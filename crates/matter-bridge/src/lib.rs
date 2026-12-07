@@ -406,9 +406,11 @@ pub async fn serve_on<S: KvBlobStore, N: EthernetDriver>(
     requests: tokio::sync::mpsc::Sender<Request>,
 ) -> Result<()> {
     // See stable_waker: without it rs-matter's timer queue keeps the task awake.
-    stable_waker::StableWaker::new(serve_matter(
-        settings, platform, kinds, features, rx, gestures, requests,
-    ))
+    boxed_future(move || {
+        stable_waker::StableWaker::new(serve_matter(
+            settings, platform, kinds, features, rx, gestures, requests,
+        ))
+    })
     .await
 }
 
@@ -427,6 +429,95 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
         )),
         discriminator: settings.discriminator,
     };
+    // Startup runs out of line: inlined, its temporaries would stay reserved in
+    // this future's poll frame, on the stack, for as long as the bridge serves.
+    let endpoints = checked_endpoints(&settings, kinds, features)?;
+    let (climate_attributes, meter_attributes) = cluster_attributes(kinds, features);
+    let (device_types, clusters) = cluster_lists(
+        &endpoints,
+        kinds,
+        features,
+        &climate_attributes,
+        &meter_attributes,
+    )?;
+    let mut endpoints = endpoints;
+    for ep in &mut endpoints {
+        if let Some(types) = device_types.get(&ep.id) {
+            ep.device_types = types;
+        }
+        if let Some(list) = clusters.get(&ep.id) {
+            ep.clusters = list;
+        }
+    }
+    let default_details = BasicInfoConfig {
+        vendor_name: "zigbee-matter-rs",
+        product_name: settings.bridge_name,
+        sw_ver_str: env!("CARGO_PKG_VERSION"),
+        device_name: settings.bridge_name,
+        serial_no: settings.instance_id,
+        ..TEST_DEV_DET
+    };
+    let details = platform.basic_info.unwrap_or(&default_details);
+    // Built in place on the heap, per call: a supervisor may serve again after
+    // a failure without restarting the process.
+    let mut space = Box::<MatterStack<HEAP, EthNetwork>>::new_uninit();
+    space.init_with(MatterStack::init_with_port(
+        details,
+        DevCommData::Passcode(comm),
+        &TEST_DEV_ATT,
+        settings.matter_port,
+    ));
+    // SAFETY: init_with completed and initialized the entire boxed stack.
+    let stack = unsafe { space.assume_init() };
+    let mut store = platform.store;
+    let storage_failed = async {
+        match platform.storage_failed {
+            // Fires on a reported failure or when the store's sender is gone.
+            Some(mut failed) => drop(failed.wait_for(|&failed| failed).await),
+            None => std::future::pending().await,
+        }
+    };
+    let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
+    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
+    boxed_future(|| stack.startup(&crypto, &mut store)).await?;
+    eprintln!(
+        "Matter operational fabrics: {}",
+        stack.matter().with_state(|s| s.fabrics.iter().count())
+    );
+    let rand = crypto.rand()?;
+    let network = platform.network;
+    let run = boxed_future(|| {
+        let dm = model::handlers(
+            stack.matter(),
+            rand,
+            &endpoints,
+            kinds,
+            features,
+            labels,
+            rx,
+            gestures,
+            requests,
+            settings.instance_id,
+            settings.freshness,
+        );
+        stack.run_eth(network, &crypto, dm, stack.kv(store), ())
+    });
+    tokio::select! {
+        biased;
+        _ = storage_failed => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
+        result = run => { result?; }
+    }
+    Ok(())
+}
+
+type Attributes = Vec<rs_matter::dm::Attribute>;
+
+#[inline(never)]
+fn checked_endpoints<'a>(
+    settings: &Instance<'_>,
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> Result<Vec<rs_matter::dm::Endpoint<'a>>> {
     ensure!(
         matches!(settings.instance_id.len(), 24 | 32)
             && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -450,7 +541,7 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
         )),
         "lighting feature requires a bound light or plug-in endpoint"
     );
-    let mut endpoints = model::endpoints(kinds, features);
+    let endpoints = model::endpoints(kinds, features);
     ensure!(
         features
             .identification
@@ -669,6 +760,14 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
             ),
         "invalid voltage calibration"
     );
+    Ok(endpoints)
+}
+
+#[inline(never)]
+fn cluster_attributes(
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> (BTreeMap<u16, Attributes>, BTreeMap<(u16, u32), Attributes>) {
     let climate_attributes: BTreeMap<_, _> = kinds
         .iter()
         .filter_map(|(&id, &kind)| {
@@ -690,9 +789,24 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
                 })
         })
         .collect();
+    (climate_attributes, meter_attributes)
+}
+
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn cluster_lists<'a>(
+    endpoints: &[rs_matter::dm::Endpoint<'a>],
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+    climate_attributes: &'a BTreeMap<u16, Attributes>,
+    meter_attributes: &'a BTreeMap<(u16, u32), Attributes>,
+) -> Result<(
+    BTreeMap<u16, Vec<rs_matter::dm::DeviceType>>,
+    BTreeMap<u16, Vec<rs_matter::dm::Cluster<'a>>>,
+)> {
     let mut device_types = BTreeMap::new();
     let mut clusters = BTreeMap::new();
-    for ep in &endpoints {
+    for ep in endpoints {
         // Root and aggregator have fixed metadata and no physical device kind.
         let Some(kind) = kinds.get(&ep.id).copied() else {
             continue;
@@ -833,7 +947,7 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
                 }
             }
             if let Some(quantities) = meters {
-                for (&(owner, cluster), attrs) in &meter_attributes {
+                for (&(owner, cluster), attrs) in meter_attributes {
                     if owner == ep.id {
                         let meta = meter::with_attributes(
                             cluster,
@@ -871,67 +985,17 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
             clusters.insert(ep.id, list);
         }
     }
-    for ep in &mut endpoints {
-        if let Some(types) = device_types.get(&ep.id) {
-            ep.device_types = types;
-        }
-        if let Some(list) = clusters.get(&ep.id) {
-            ep.clusters = list;
-        }
-    }
-    let default_details = BasicInfoConfig {
-        vendor_name: "zigbee-matter-rs",
-        product_name: settings.bridge_name,
-        sw_ver_str: env!("CARGO_PKG_VERSION"),
-        device_name: settings.bridge_name,
-        serial_no: settings.instance_id,
-        ..TEST_DEV_DET
-    };
-    let details = platform.basic_info.unwrap_or(&default_details);
-    // Built in place on the heap, per call: a supervisor may serve again after
-    // a failure without restarting the process.
-    let mut space = Box::<MatterStack<HEAP, EthNetwork>>::new_uninit();
-    space.init_with(MatterStack::init_with_port(
-        details,
-        DevCommData::Passcode(comm),
-        &TEST_DEV_ATT,
-        settings.matter_port,
-    ));
-    // SAFETY: init_with completed and initialized the entire boxed stack.
-    let stack = unsafe { space.assume_init() };
-    let mut store = platform.store;
-    let storage_failed = async {
-        match platform.storage_failed {
-            // Fires on a reported failure or when the store's sender is gone.
-            Some(mut failed) => drop(failed.wait_for(|&failed| failed).await),
-            None => std::future::pending().await,
-        }
-    };
-    let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
-    let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
-    stack.startup(&crypto, &mut store).await?;
-    eprintln!(
-        "Matter operational fabrics: {}",
-        stack.matter().with_state(|s| s.fabrics.iter().count())
-    );
-    let dm = model::handlers(
-        stack.matter(),
-        crypto.rand()?,
-        &endpoints,
-        kinds,
-        features,
-        labels,
-        rx,
-        gestures,
-        requests,
-        settings.instance_id,
-        settings.freshness,
-    );
-    let run = stack.run_eth(platform.network, &crypto, dm, stack.kv(store), ());
-    tokio::select! {
-        biased;
-        _ = storage_failed => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
-        result = run => { result?; }
-    }
-    Ok(())
+    Ok((device_types, clusters))
+}
+
+/// Build a future directly into the heap, behind a trait object. A large
+/// future built inline is first assembled in the caller's stack frame, and
+/// async poll frames keep that space reserved for as long as they run, below
+/// everything the bridge does. Kept out of line so the temporary lives in this
+/// short-lived frame instead.
+#[inline(never)]
+pub(crate) fn boxed_future<'a, F: Future + 'a>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + 'a>> {
+    Box::pin(make())
 }

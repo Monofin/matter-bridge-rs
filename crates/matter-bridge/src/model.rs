@@ -660,6 +660,7 @@ impl basic::ClusterHandler for Basic<'_> {
         }
     }
 }
+#[inline(never)]
 pub fn handlers<'a>(
     matter: &'a Matter<'a>,
     mut rng: impl Rng + Copy,
@@ -741,22 +742,6 @@ pub fn handlers<'a>(
         EmptyHandler
             .chain(|e,c| e>=2 && c == crate::configuration::CLUSTER_ID,
                 crate::configuration::Configuration { view: view.clone(), kinds, requests: requests.clone() })
-            .chain(
-                |e, _| e == 0,
-                Async(MatterStack::<HEAP, EthNetwork>::root_handler(
-                    matter,
-                    &(),
-                    rng,
-                )),
-            )
-            .chain(
-                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rng)).adapt()),
-            )
-            .chain(
-                |e, c| e >= 2 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new(Dataver::new_rand(&mut rng)).adapt()),
-            )
             .chain(
                 |ep,c| ep >= 2 && c == 0x50,
                 mode_select::HandlerAsyncAdaptor(crate::modes::Modes { view:view.clone(), definitions:modes, requests:requests.clone() }),
@@ -892,6 +877,25 @@ pub fn handlers<'a>(
             .chain(
                 |e, c| e >= 2 && c == Flow::CLUSTER.id,
                 Async(flow::HandlerAdaptor(Flow(view))),
+            )
+            // The last link is matched first, and each link a request passes is
+            // a stack frame: keep the root node (commissioning, CASE, ACL) and
+            // Descriptor, which every controller reads, at the front.
+            .chain(
+                |e, c| e >= 2 && c == desc::DescHandler::CLUSTER.id,
+                Async(desc::DescHandler::new(Dataver::new_rand(&mut rng)).adapt()),
+            )
+            .chain(
+                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
+                Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rng)).adapt()),
+            )
+            .chain(
+                |e, _| e == 0,
+                Async(MatterStack::<HEAP, EthNetwork>::root_handler(
+                    matter,
+                    &(),
+                    rng,
+                )),
             ),
     )
 }

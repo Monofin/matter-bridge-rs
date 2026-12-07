@@ -18,6 +18,7 @@ pub(crate) struct Labels<'a> {
 }
 
 impl<'a> Labels<'a> {
+    #[inline(never)]
     pub fn load(
         defaults: &'a BTreeMap<u16, String>,
         endpoints: impl Iterator<Item = u16>,
