@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/matter-bridge"]
+members = ["crates/matter-bridge", "crates/matter-bridge-host"]
 resolver = "3"
 exclude = ["vendor/rs-matter-node-core"]
 

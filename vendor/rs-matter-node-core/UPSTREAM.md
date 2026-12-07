@@ -21,3 +21,7 @@ feature. Only these active startup paths are affected; unrelated optional keys
 are not preemptively rejected. The capacity test uses the production 32 KiB
 scratch accessor and requires five stored and restored fabrics, avoiding a
 vacuous comparison after an ignored small-buffer failure.
+
+`MATTER_BRIDGE_VENDORED` in `src/lib.rs` is a marker constant with no behaviour.
+`matter-bridge` refers to it so that a consumer missing the `[patch]` entry fails
+to compile rather than silently building the upstream package.

@@ -1,4 +1,5 @@
-use crate::identify::{Identify, Presentation};
+use crate::identify::Identify;
+use crate::local_identify::LocalIdentify;
 use crate::meter::Electrical;
 use rs_matter::dm::clusters::decl::identify::{self, ClusterAsyncHandler as _};
 use rs_matter::dm::clusters::decl::mode_select::{self, ClusterAsyncHandler as _};
@@ -6,8 +7,10 @@ use rs_matter::dm::clusters::decl::{
     electrical_energy_measurement as electrical_energy,
     electrical_power_measurement as electrical_power, power_topology,
 };
+#[cfg(feature = "groups-scenes")]
 pub(crate) const GROUPS: Cluster<'static> =
     <crate::groups::Groups<'static> as rs_matter::dm::clusters::groups::ClusterHandler>::CLUSTER;
+#[cfg(feature = "groups-scenes")]
 pub(crate) const SCENES: Cluster<'static> = <crate::scenes_core::ScenesHandler<'static,128> as rs_matter::dm::clusters::decl::scenes_management::ClusterAsyncHandler>::CLUSTER;
 pub(crate) const LIGHTING: Cluster<'static> = Power::<true>::CLUSTER;
 pub(crate) const LEVEL_STARTUP: Cluster<'static> = Level::<true>::CLUSTER;
@@ -15,6 +18,12 @@ pub(crate) const IDENTIFY_EFFECTS: Cluster<'static> = IDENTIFY.with_cmds(rs_matt
     identify::CommandId::Identify | identify::CommandId::TriggerEffect
 ));
 pub(crate) const IDENTIFY: Cluster<'static> = Identify::CLUSTER;
+pub(crate) const LOCAL_IDENTIFY: Cluster<'static> =
+    <LocalIdentify as rs_matter::dm::clusters::identify::ClusterHandler>::CLUSTER;
+pub(crate) const BASIC_MINIMAL: Cluster<'static> = Basic::CLUSTER.with_attrs(rs_matter::with!(
+    required;
+    basic::AttributeId::UniqueID | basic::AttributeId::Reachable
+));
 use crate::air::{AirSubstance, Concentration, Overall};
 use crate::button::{Gesture, Switch};
 use crate::color::Color;
@@ -81,6 +90,7 @@ pub(crate) fn path(ctx: &impl ReadContext) -> crate::AttributePath {
     (attr.endpoint_id, attr.cluster_id, attr.attr_id)
 }
 pub(crate) struct View {
+    #[cfg(feature = "groups-scenes")]
     pub(crate) scenes: Rc<crate::scenes_core::ScenesState<128>>,
     pub(crate) projected: watch::Sender<u64>,
     reachable: RefCell<std::collections::BTreeSet<u16>>,
@@ -88,6 +98,7 @@ pub(crate) struct View {
     pub(crate) values: RefCell<BTreeMap<crate::AttributePath, i64>>,
     pub(crate) measurement_version: Dataver,
     basic_version: Dataver,
+    pub(crate) false_when_unknown: std::collections::BTreeSet<u16>,
 }
 impl View {
     pub(crate) fn read<T: TryFrom<i64>>(
@@ -416,6 +427,7 @@ pub fn endpoints<'a>(
 struct Basic<'a> {
     labels: std::cell::RefCell<crate::labels::Labels<'a>>,
     names: &'a BTreeMap<u16, (String, String)>,
+    unique_ids: &'a BTreeMap<u16, String>,
     view: Rc<View>,
     instance: &'a str,
     kinds: &'a BTreeMap<u16, Kind>,
@@ -481,6 +493,9 @@ impl basic::ClusterHandler for Basic<'_> {
         b: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
         let ep = ctx.attr().endpoint_id;
+        if let Some(id) = self.unique_ids.get(&ep) {
+            return Ok(b.set(id)?);
+        }
         // Preserve endpoint 2's already commissioned identity. Limit the total to 32 bytes.
         let suffix = format!("-{ep:x}");
         let prefix = 28.min(32 - suffix.len());
@@ -591,11 +606,14 @@ impl basic::ClusterHandler for Basic<'_> {
                             (cluster, attr),
                             (6, 0) | (8, 0) | (0x300, 0 | 1 | 3 | 4 | 7 | 8 | 0x4000 | 0x4001)
                         ) {
-                            crate::scenes_core::SceneInvalidator::scenable_attribute_changed(
-                                &*self.view.scenes,
-                                ep,
-                            );
-                            ctx.notify_attr_changed(ep, 0x62, 2);
+                            #[cfg(feature = "groups-scenes")]
+                            {
+                                crate::scenes_core::SceneInvalidator::scenable_attribute_changed(
+                                    &*self.view.scenes,
+                                    ep,
+                                );
+                                ctx.notify_attr_changed(ep, 0x62, 2);
+                            }
                         }
                         self.view.measurement_version.changed();
                         if self.kinds.get(&ep) != Some(&Kind::Button)
@@ -647,26 +665,28 @@ pub fn handlers<'a>(
     mut rng: impl Rng + Copy,
     endpoints: &'a [Endpoint<'a>],
     kinds: &'a BTreeMap<u16, Kind>,
-    identify_types: &'a BTreeMap<u16, Presentation>,
+    features: &'a crate::EndpointFeatures,
     labels: crate::labels::Labels<'a>,
-    names: &'a BTreeMap<u16, (String, String)>,
-    meters: &'a crate::meter::Calibrations,
-    voltages: &'a BTreeMap<u16, crate::Accuracy>,
-    power_modes: &'a BTreeMap<u16, crate::PowerMode>,
-    batteries: &'a BTreeMap<u16, crate::Battery>,
-    modes: &'a BTreeMap<u16, crate::modes::Definition>,
-    radar: &'a BTreeMap<u16, crate::radar::Settings>,
-    cover_mode_masks: &'a BTreeMap<u16, u8>,
-    lighting: &'a std::collections::BTreeSet<u16>,
     input: watch::Receiver<Samples>,
     gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
     requests: tokio::sync::mpsc::Sender<crate::Request>,
     instance: &'a str,
     freshness: Duration,
 ) -> impl DataModel + 'a {
+    let identify_types = &features.identification;
+    let names = &features.names;
+    let meters = &features.meters;
+    let voltages = &features.voltages;
+    let power_modes = &features.power_modes;
+    let batteries = &features.batteries;
+    let modes = &features.modes;
+    let radar = &features.radar;
+    let cover_mode_masks = &features.cover_mode_masks;
+    let lighting = &features.lighting;
     let requests = crate::Commands::new(requests);
     let view = Rc::new(View {
         projected: watch::channel(0).0,
+        #[cfg(feature = "groups-scenes")]
         scenes: Rc::new(crate::scenes_core::ScenesState::for_endpoints(
             endpoints
                 .iter()
@@ -678,7 +698,44 @@ pub fn handlers<'a>(
         values: Default::default(),
         basic_version: Dataver::new_rand(&mut rng),
         measurement_version: Dataver::new_rand(&mut rng),
+        false_when_unknown: features.false_when_unknown.clone(),
     });
+    let local_identify = LocalIdentify::new(
+        features.local_identify.iter().copied(),
+        Dataver::new_rand(&mut rng),
+        || Dataver::new_rand(&mut rng),
+    );
+    #[cfg(feature = "groups-scenes")]
+    let group_scenes = rs_matter::dm::ChainedHandler::new_with_matcher(
+        |_: u16, c: u32| c == GROUPS.id,
+        Async(rs_matter::dm::clusters::groups::HandlerAdaptor(
+            crate::groups::Groups {
+                matter,
+                version: Dataver::new_rand(&mut rng),
+                input: input.clone(),
+                freshness,
+                scenes: view.scenes.clone(),
+            },
+        )),
+        rs_matter::dm::ChainedHandler::new_with_matcher(
+            |_: u16, c: u32| c == SCENES.id,
+            rs_matter::dm::clusters::decl::scenes_management::HandlerAsyncAdaptor(
+                crate::scenes_core::ScenesHandler::new(
+                    Dataver::new_rand(&mut rng),
+                    matter,
+                    view.scenes.clone(),
+                    crate::scenes::LightingScenes {
+                        view: view.clone(),
+                        requests: requests.clone(),
+                        kinds,
+                    },
+                ),
+            ),
+            EmptyHandler,
+        ),
+    );
+    #[cfg(not(feature = "groups-scenes"))]
+    let group_scenes = EmptyHandler;
     (
         Node::new(endpoints),
         EmptyHandler
@@ -705,17 +762,8 @@ pub fn handlers<'a>(
                 mode_select::HandlerAsyncAdaptor(crate::modes::Modes { view:view.clone(), definitions:modes, requests:requests.clone() }),
             )
             .chain(
-                |ep,c| ep >= 2 && c == GROUPS.id,
-                Async(rs_matter::dm::clusters::groups::HandlerAdaptor(crate::groups::Groups {
-                    matter, version: Dataver::new_rand(&mut rng), input: input.clone(), freshness, scenes: view.scenes.clone(),
-                })),
-            )
-            .chain(
-                |ep,c| ep >= 2 && c == SCENES.id,
-                rs_matter::dm::clusters::decl::scenes_management::HandlerAsyncAdaptor(crate::scenes_core::ScenesHandler::new(
-                    Dataver::new_rand(&mut rng), matter, view.scenes.clone(),
-                    crate::scenes::LightingScenes {view:view.clone(),requests:requests.clone(),kinds},
-                )),
+                |ep,c| ep >= 2 && (c == 0x0004 || c == 0x0062),
+                group_scenes,
             )
             .chain(
                 |ep,c| ep >= 2 && c == 0x2f,
@@ -725,16 +773,21 @@ pub fn handlers<'a>(
             )
             .chain(
                 |ep,c| ep >= 2 && c==IDENTIFY.id,
-                identify::HandlerAsyncAdaptor(Identify {
-                    methods: identify_types, input: input.clone(), requests: requests.clone(),
-                    version: Dataver::new_rand(&mut rng), freshness,
-                }),
+                rs_matter::dm::ChainedHandler::new_with_matcher(
+                    move |ep: u16, _: u32| features.local_identify.contains(&ep),
+                    Async(identify::HandlerAdaptor(local_identify)),
+                    identify::HandlerAsyncAdaptor(Identify {
+                        methods: identify_types, input: input.clone(), requests: requests.clone(),
+                        version: Dataver::new_rand(&mut rng), freshness,
+                    }),
+                ),
             )
             .chain(
                 |e, c| e >= 2 && c == Basic::CLUSTER.id,
                 Async(basic::HandlerAdaptor(Basic {
                     labels: std::cell::RefCell::new(labels),
                     names,
+                    unique_ids: &features.unique_ids,
                     view: view.clone(),
                     input:input.clone(),
                     kinds,

@@ -13,9 +13,10 @@ mod meter;
 pub mod modes;
 mod notifications;
 pub mod radar;
+mod restore;
 mod soil;
-mod storage;
-pub use storage::verify_restored_state;
+#[doc(hidden)]
+pub use restore::verify_kv_state;
 mod validity;
 pub use air::AirSubstance;
 pub use meter::{Accuracy, ElectricalMeasurement, ElectricalQuantity, PowerMode};
@@ -30,37 +31,45 @@ mod labels;
 mod level;
 pub use level::{LevelAction, LevelCommand};
 mod identify;
+mod local_identify;
 pub use identify::Presentation;
 mod command_scope;
+#[cfg(feature = "groups-scenes")]
 mod groups;
+#[cfg(feature = "groups-scenes")]
 mod groups_core;
 mod model;
 mod power;
 pub use command_scope::{CommandPermit, Commands};
+#[cfg(feature = "groups-scenes")]
 mod scenes;
+#[cfg(feature = "groups-scenes")]
 mod scenes_core;
 use anyhow::{Result, ensure};
 pub use button::Gesture;
 pub use power::{CommandError, LightingCommand, Operation, PowerCommand, Receipt, Request};
 use rs_matter::{
     BasicCommData, DevCommData,
+    basic_info::BasicInfoConfig,
     crypto::{Crypto, default_crypto},
     dm::{
         devices::test::{DAC_PRIVKEY, TEST_DEV_ATT, TEST_DEV_DET},
-        networks::{SysNetifs, eth::EthNetwork},
+        networks::eth::EthNetwork,
     },
     pairing::{Spake2pVerifierPassword, Spake2pVerifierPasswordRef},
-    stack::{MatterStack, eth::PreexistingEthernet, net::std::StdNetStack},
-    transport::network::mdns::builtin::BuiltinMdns,
+    persist::KvBlobStore,
+    stack::{MatterStack, eth::EthernetDriver},
     utils::init::InitMaybeUninit,
 };
 use static_cell::StaticCell;
 use std::collections::BTreeMap;
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+// The vendored node core (strict fabric storage, bridge group capacity) is
+// required. A consumer without the [patch] entry fails to compile here instead
+// of silently building the upstream package.
+const _: () = rs_matter_node_core::MATTER_BRIDGE_VENDORED;
 
 #[derive(Clone, Copy)]
 pub struct Sample {
@@ -78,6 +87,8 @@ pub struct Samples {
     activity: BTreeMap<u16, Instant>,
     invalidated: BTreeMap<u16, Instant>,
     transitions: BTreeMap<(u16, u32), Instant>,
+    source_driven: std::collections::BTreeSet<u16>,
+    unknown: std::collections::BTreeSet<u16>,
 }
 impl Samples {
     pub fn new() -> Self {
@@ -101,10 +112,31 @@ impl Samples {
     pub(crate) fn transition(&self, endpoint: u16, cluster: u32) -> Option<Instant> {
         self.transitions.get(&(endpoint, cluster)).copied()
     }
+    /// Liveness of `endpoint` follows its source instead of a freshness timeout:
+    /// it is reachable while it has a value and is not marked unknown, and its
+    /// values never expire. Used where the source reports loss explicitly (an
+    /// alarm panel's zone status, for example).
+    pub fn set_source_driven(&mut self, endpoint: u16) {
+        self.source_driven.insert(endpoint);
+    }
+    pub fn is_source_driven(&self, endpoint: u16) -> bool {
+        self.source_driven.contains(&endpoint)
+    }
+    /// The source no longer knows a source-driven endpoint's state. It becomes
+    /// unreachable and keeps its last values until the next insert for it.
+    pub fn mark_unknown(&mut self, endpoint: u16) {
+        if self.unknown.insert(endpoint) {
+            self.revision = self
+                .revision
+                .checked_add(1)
+                .expect("observation revision exhausted");
+        }
+    }
     pub fn insert(&mut self, path: AttributePath, sample: Sample) -> Option<Sample> {
         if !self.accepts(path.0, sample.received) {
             return None;
         }
+        self.unknown.remove(&path.0);
         self.revision = self
             .revision
             .checked_add(1)
@@ -154,6 +186,10 @@ impl Samples {
             .expect("observation revision exhausted");
     }
     pub fn reachable(&self, endpoint: u16, now: Instant, freshness: Duration) -> bool {
+        if self.source_driven.contains(&endpoint) {
+            return !self.unknown.contains(&endpoint)
+                && self.values.keys().any(|&(ep, _, _)| ep == endpoint);
+        }
         if let Some(&active) = self.activity.get(&endpoint) {
             return active + freshness > now;
         }
@@ -167,8 +203,10 @@ impl Samples {
     pub(crate) fn activity_deadline(&self, now: Instant, freshness: Duration) -> Option<Instant> {
         let explicit = self.activity.values().copied();
         let inferred = self.values.iter().filter_map(|(&(ep, _, _), sample)| {
-            (!self.activity.contains_key(&ep) && !self.invalidated.contains_key(&ep))
-                .then_some(sample.received)
+            (!self.activity.contains_key(&ep)
+                && !self.invalidated.contains_key(&ep)
+                && !self.source_driven.contains(&ep))
+            .then_some(sample.received)
         });
         explicit
             .chain(inferred)
@@ -318,6 +356,17 @@ pub struct EndpointFeatures {
     pub identification: BTreeMap<u16, Presentation>,
     pub identification_effects: std::collections::BTreeSet<u16>,
     pub concentrations: BTreeMap<u16, Vec<AirSubstance>>,
+    /// Bridged UniqueID per endpoint. Without an entry it is the first 28
+    /// characters of the instance ID followed by `-{endpoint:x}`.
+    pub unique_ids: BTreeMap<u16, String>,
+    /// Bridged Basic Information with only UniqueID and Reachable.
+    pub minimal_basic: std::collections::BTreeSet<u16>,
+    /// Identify handled on the bridge itself (IdentifyType None, local
+    /// countdown) for endpoints without a physical identification method.
+    pub local_identify: std::collections::BTreeSet<u16>,
+    /// Contact, leak and occupancy detectors that read false instead of
+    /// failing when no value is known.
+    pub false_when_unknown: std::collections::BTreeSet<u16>,
 }
 
 pub struct Instance<'a> {
@@ -332,30 +381,25 @@ pub struct Instance<'a> {
 
 const HEAP: usize = 512 * 1024;
 
-/// Run one development-attested bridge per process. The caller owns shutdown.
-pub async fn serve(
-    settings: Instance<'_>,
-    fabric_dir: &Path,
-    kinds: &BTreeMap<u16, Kind>,
-    rx: watch::Receiver<Samples>,
-    gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
-    requests: tokio::sync::mpsc::Sender<Request>,
-) -> Result<()> {
-    serve_with_features(
-        settings,
-        fabric_dir,
-        kinds,
-        &EndpointFeatures::default(),
-        rx,
-        gestures,
-        requests,
-    )
-    .await
+/// What the bridge runs on: its fabric store, network and root identity.
+pub struct Platform<S, N> {
+    /// Matter fabric, ACL and bridge settings storage.
+    pub store: S,
+    /// Becomes true when a durable write failed; serving then stops so the
+    /// instance is reopened from its last durable state.
+    pub storage_failed: Option<watch::Receiver<bool>>,
+    pub network: N,
+    /// Root Basic Information. `None` presents vendor "zigbee-matter-rs",
+    /// `Instance::bridge_name` as product and device name, and this crate's
+    /// version, as zigbee-matter-rs always has.
+    pub basic_info: Option<&'static BasicInfoConfig<'static>>,
 }
 
-pub async fn serve_with_features(
+/// Run one development-attested bridge per process on the given platform. The
+/// caller owns shutdown.
+pub async fn serve_on<S: KvBlobStore, N: EthernetDriver>(
     settings: Instance<'_>,
-    fabric_dir: &Path,
+    platform: Platform<S, N>,
     kinds: &BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
     rx: watch::Receiver<Samples>,
@@ -364,14 +408,14 @@ pub async fn serve_with_features(
 ) -> Result<()> {
     // See stable_waker: without it rs-matter's timer queue keeps the task awake.
     stable_waker::StableWaker::new(serve_matter(
-        settings, fabric_dir, kinds, features, rx, gestures, requests,
+        settings, platform, kinds, features, rx, gestures, requests,
     ))
     .await
 }
 
-async fn serve_matter(
+async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
     settings: Instance<'_>,
-    fabric_dir: &Path,
+    platform: Platform<S, N>,
     kinds: &BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
     rx: watch::Receiver<Samples>,
@@ -386,7 +430,7 @@ async fn serve_matter(
         discriminator: settings.discriminator,
     };
     ensure!(
-        settings.instance_id.len() == 32
+        matches!(settings.instance_id.len(), 24 | 32)
             && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid instance ID"
     );
@@ -422,6 +466,32 @@ async fn serve_matter(
             .iter()
             .all(|id| features.identification.contains_key(id)),
         "Identify effects require a bound Identify endpoint"
+    );
+    ensure!(
+        features.unique_ids.keys().all(|id| kinds.contains_key(id))
+            && features
+                .unique_ids
+                .values()
+                .all(|u| !u.is_empty() && u.len() <= 32)
+            && features
+                .minimal_basic
+                .iter()
+                .all(|id| kinds.contains_key(id)),
+        "invalid bridged identity"
+    );
+    ensure!(
+        features
+            .local_identify
+            .iter()
+            .all(|id| kinds.contains_key(id) && !features.identification.contains_key(id)),
+        "local Identify requires a bound endpoint without a physical method"
+    );
+    ensure!(
+        features.false_when_unknown.iter().all(|id| matches!(
+            kinds.get(id),
+            Some(Kind::Contact | Kind::WaterLeak | Kind::Occupancy(_))
+        )),
+        "false_when_unknown applies to detectors only"
     );
     ensure!(
         features
@@ -643,7 +713,11 @@ async fn serve_matter(
                 kinds.get(&ep.id),
                 Some(Kind::Fan(_) | Kind::HeatThermostat(_) | Kind::Thermostat(_))
             );
+        let minimal_basic = features.minimal_basic.contains(&ep.id);
+        let local_identify = features.local_identify.contains(&ep.id);
         if matches!(kinds.get(&ep.id), Some(Kind::DeviceConfiguration(_)))
+            || minimal_basic
+            || local_identify
             || identify
             || gases.is_some()
             || meters.is_some()
@@ -658,6 +732,16 @@ async fn serve_matter(
             || matches!(kind, Kind::Fan(_))
         {
             let mut list = ep.clusters.to_vec();
+            if minimal_basic {
+                for c in &mut list {
+                    if c.id == model::BASIC_MINIMAL.id {
+                        *c = model::BASIC_MINIMAL;
+                    }
+                }
+            }
+            if local_identify {
+                list.insert(2, model::LOCAL_IDENTIFY);
+            }
             if let Some(cap) = ThermostatCapabilities::from_kind(kind) {
                 ensure!(cap.valid(), "invalid thermostat capabilities");
                 if let Some(c) = list.iter_mut().find(|c| c.id == 0x201) {
@@ -695,9 +779,11 @@ async fn serve_matter(
                     }
                 }
             }
+            #[cfg(feature = "groups-scenes")]
             if groups {
                 list.push(model::GROUPS);
             }
+            #[cfg(feature = "groups-scenes")]
             if scenes {
                 list.push(model::SCENES);
             }
@@ -795,14 +881,17 @@ async fn serve_matter(
             ep.clusters = list;
         }
     }
-    let details = Box::leak(Box::new(rs_matter::basic_info::BasicInfoConfig {
-        vendor_name: "zigbee-matter-rs",
-        product_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
-        sw_ver_str: env!("CARGO_PKG_VERSION"),
-        device_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
-        serial_no: Box::leak(settings.instance_id.to_owned().into_boxed_str()),
-        ..TEST_DEV_DET
-    }));
+    let details = match platform.basic_info {
+        Some(details) => details,
+        None => Box::leak(Box::new(BasicInfoConfig {
+            vendor_name: "zigbee-matter-rs",
+            product_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
+            sw_ver_str: env!("CARGO_PKG_VERSION"),
+            device_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
+            serial_no: Box::leak(settings.instance_id.to_owned().into_boxed_str()),
+            ..TEST_DEV_DET
+        })),
+    };
     let stack = STACK
         .try_uninit()
         .ok_or_else(|| anyhow::anyhow!("Matter instance already initialized in this process"))?
@@ -812,9 +901,14 @@ async fn serve_matter(
             &TEST_DEV_ATT,
             settings.matter_port,
         ));
-    let kv_dir = fabric_dir;
-    let mut store = storage::FabricStore::open(kv_dir)?;
-    let mut storage_failed = store.failures();
+    let mut store = platform.store;
+    let storage_failed = async {
+        match platform.storage_failed {
+            // Fires on a reported failure or when the store's sender is gone.
+            Some(mut failed) => drop(failed.wait_for(|&failed| failed).await),
+            None => std::future::pending().await,
+        }
+    };
     let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     stack.startup(&crypto, &mut store).await?;
@@ -827,33 +921,18 @@ async fn serve_matter(
         crypto.rand()?,
         &endpoints,
         kinds,
-        &features.identification,
+        features,
         labels,
-        &features.names,
-        &features.meters,
-        &features.voltages,
-        &features.power_modes,
-        &features.batteries,
-        &features.modes,
-        &features.radar,
-        &features.cover_mode_masks,
-        &features.lighting,
         rx,
         gestures,
         requests,
         settings.instance_id,
         settings.freshness,
     );
-    let run = stack.run_eth(
-        PreexistingEthernet::new(StdNetStack::new(), SysNetifs, &(), BuiltinMdns::new()),
-        &crypto,
-        dm,
-        stack.kv(store),
-        (),
-    );
+    let run = stack.run_eth(platform.network, &crypto, dm, stack.kv(store), ());
     tokio::select! {
         biased;
-        _ = storage_failed.wait_for(|&failed| failed) => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
+        _ = storage_failed => anyhow::bail!("Matter storage write failed; reopen the saved instance before serving"),
         result = run => { result?; }
     }
     Ok(())

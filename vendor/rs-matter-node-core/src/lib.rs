@@ -33,6 +33,11 @@ extern crate alloc;
 // This mod MUST go first, so that the others see its macros.
 pub(crate) mod fmt;
 
+/// Present only in the copy vendored by matter-bridge-rs. `matter-bridge`
+/// references it so a consumer that forgot the `[patch]` entry fails to build
+/// instead of silently using the upstream package.
+pub const MATTER_BRIDGE_VENDORED: () = ();
+
 pub mod acl;
 pub mod basic_info;
 pub mod fabric;

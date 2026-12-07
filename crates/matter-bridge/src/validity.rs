@@ -52,6 +52,9 @@ pub(crate) fn value(
     freshness: Duration,
 ) -> Option<i64> {
     let sample = input.get(&path)?;
+    if input.is_source_driven(path.0) {
+        return sample.value;
+    }
     (retained(path, input, kinds) || sample.received + freshness > now)
         .then_some(sample.value)
         .flatten()
@@ -66,12 +69,84 @@ pub(crate) fn deadline(
     freshness: Duration,
 ) -> Option<Instant> {
     let expiry = sample.received + freshness;
-    (!retained(path, input, kinds) && expiry > now).then_some(expiry)
+    (!input.is_source_driven(path.0) && !retained(path, input, kinds) && expiry > now)
+        .then_some(expiry)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn source_driven_endpoints_follow_their_source_not_the_clock() {
+        let at = Instant::now();
+        let freshness = Duration::from_secs(4);
+        let much_later = at + Duration::from_secs(3600);
+        let kinds = [(2, Kind::Contact), (3, Kind::Contact)].into();
+        let contact = (2, 0x45, 0);
+        let mut input = Samples::new();
+        input.set_source_driven(2);
+        assert!(!input.reachable(2, at, freshness), "no value yet");
+        input.insert(
+            contact,
+            Sample {
+                value: Some(1),
+                received: at,
+            },
+        );
+        input.insert(
+            (3, 0x45, 0),
+            Sample {
+                value: Some(1),
+                received: at,
+            },
+        );
+        assert!(input.reachable(2, much_later, freshness));
+        assert!(
+            !input.reachable(3, much_later, freshness),
+            "clock-driven endpoint expires"
+        );
+        assert_eq!(
+            value(contact, &input, &kinds, much_later, freshness),
+            Some(1)
+        );
+        let sample = *input.get(&contact).unwrap();
+        assert_eq!(
+            deadline(contact, &sample, &input, &kinds, at, freshness),
+            None
+        );
+        assert_eq!(
+            input.activity_deadline(at, freshness),
+            Some(at + freshness),
+            "only endpoint 3 schedules expiry"
+        );
+        let before = input.revision();
+        input.mark_unknown(2);
+        assert!(input.revision() > before, "subscribers see the loss");
+        let marked = input.revision();
+        input.mark_unknown(2);
+        assert_eq!(input.revision(), marked, "repeated loss is not a change");
+        assert!(!input.reachable(2, at, freshness));
+        assert_eq!(
+            value(contact, &input, &kinds, much_later, freshness),
+            Some(1),
+            "last reading is kept while unknown"
+        );
+        input.insert(
+            contact,
+            Sample {
+                value: Some(0),
+                received: much_later,
+            },
+        );
+        assert!(
+            input.reachable(2, much_later, freshness),
+            "a new reading restores it"
+        );
+        assert_eq!(
+            value(contact, &input, &kinds, much_later, freshness),
+            Some(0)
+        );
+    }
     #[test]
     fn quiet_colour_settings_survive_without_refreshing_measurements() {
         let at = Instant::now();

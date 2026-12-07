@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) struct FabricStore {
+pub struct FabricStore {
     root: PathBuf,
     _lock: File,
     failed: tokio::sync::watch::Sender<bool>,
@@ -199,47 +199,12 @@ mod tests {
     }
 }
 
-/// Startup may reconcile an owner's generations or create an empty scene partition.
-/// Keep those tentative writes in memory when qualifying a read-only backup.
-struct BackupView {
-    source: FabricStore,
-    writes: std::collections::BTreeMap<u16, Option<Vec<u8>>>,
-}
-
-impl KvBlobStore for BackupView {
-    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
-        match self.writes.get(&key) {
-            Some(Some(bytes)) => {
-                let dest = buf.get_mut(..bytes.len()).ok_or(ErrorCode::NoSpace)?;
-                dest.copy_from_slice(bytes);
-                Ok(Some(dest))
-            }
-            Some(None) => Ok(None),
-            None => self.source.load(key, buf),
-        }
-    }
-
-    fn store(&mut self, key: u16, data: &[u8], _: &mut [u8]) -> Result<(), Error> {
-        self.writes.insert(key, Some(data.to_vec()));
-        Ok(())
-    }
-
-    fn remove(&mut self, key: u16, _: &mut [u8]) -> Result<(), Error> {
-        self.writes.insert(key, None);
-        Ok(())
-    }
-}
-
 /// Inspect credentials in a quiescent backup without opening the radio, updating
 /// an index, creating a lock, or changing any file in the backup.
 pub fn verify_restored_state(
     root: &Path,
-    kinds: &std::collections::BTreeMap<u16, crate::Kind>,
+    kinds: &std::collections::BTreeMap<u16, matter_bridge::Kind>,
 ) -> anyhow::Result<usize> {
-    use rs_matter::{
-        persist::{KV_BUF_SIZE, SharedKvBlobStore},
-        utils::{cell::RefCell, sync::blocking::Mutex},
-    };
     let metadata = fs::symlink_metadata(root)?;
     anyhow::ensure!(
         metadata.is_dir() && metadata.permissions().mode() & 0o077 == 0,
@@ -247,34 +212,10 @@ pub fn verify_restored_state(
     );
     let lock = regular(&root.join("store.lock"), OpenOptions::new().read(true))?;
     lock.try_lock_shared().map_err(io::Error::other)?;
-    let mut reader = FabricStore {
+    let reader = FabricStore {
         root: root.to_owned(),
         _lock: lock,
         failed: tokio::sync::watch::channel(false).0,
     };
-    let mut fabrics = rs_matter_node_core::fabric::Fabrics::new();
-    let mut buf = vec![0; rs_matter::persist::KV_BUF_SIZE];
-    fabrics.load_persist(&mut reader, &mut buf)?;
-    let count = fabrics.iter().count();
-    anyhow::ensure!(count != 0, "backup has no commissioned fabric");
-    let labels = std::collections::BTreeMap::new();
-    crate::labels::Labels::load(&labels, kinds.keys().copied(), &mut reader)?;
-    let scratch = Mutex::new(RefCell::new([0; KV_BUF_SIZE]));
-    let access = SharedKvBlobStore::new(
-        BackupView {
-            source: reader,
-            writes: Default::default(),
-        },
-        &scratch,
-    );
-    rs_matter_node_core::basic_info::BasicInfoSettings::new().load_persist(&access)?;
-    rs_matter_node_core::rtc::Rtc::new().load_persist(&access)?;
-    crate::fan::load_intents(&access)?;
-    crate::scenes_core::ScenesState::<128>::for_endpoints(
-        kinds
-            .iter()
-            .filter_map(|(&ep, kind)| kind.supports_scenes().then_some(ep)),
-    )
-    .load_persist(&access)?;
-    Ok(count)
+    matter_bridge::verify_kv_state(reader, kinds)
 }

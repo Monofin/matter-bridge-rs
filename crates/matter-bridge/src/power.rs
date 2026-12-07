@@ -147,6 +147,7 @@ pub(crate) async fn read_startup(
 
 /// Scene recall may mark state valid only after the corresponding physical
 /// observations have been projected and previous scene validity invalidated.
+#[cfg_attr(not(feature = "groups-scenes"), allow(dead_code))] // scene recall only
 pub(crate) async fn dispatch_revision_scoped(
     requests: &crate::Commands,
     endpoint: u16,

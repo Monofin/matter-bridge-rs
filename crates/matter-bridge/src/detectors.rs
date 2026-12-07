@@ -25,11 +25,12 @@ impl Occupancy<'_> {
 }
 
 fn observed(view: &View, ctx: impl ReadContext) -> Result<bool, Error> {
-    view.values
-        .borrow()
-        .get(&crate::model::path(&ctx))
-        .map(|v| *v != 0)
-        .ok_or(ErrorCode::InvalidState.into())
+    let path = crate::model::path(&ctx);
+    match view.values.borrow().get(&path) {
+        Some(v) => Ok(*v != 0),
+        None if view.false_when_unknown.contains(&path.0) => Ok(false),
+        None => Err(ErrorCode::InvalidState.into()),
+    }
 }
 
 impl boolean_state::ClusterHandler for BooleanState {
