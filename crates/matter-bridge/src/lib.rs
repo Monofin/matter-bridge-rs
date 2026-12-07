@@ -105,6 +105,10 @@ pub struct Samples {
     transitions: BTreeMap<(u16, u32), Instant>,
     source_driven: std::collections::BTreeSet<u16>,
     unknown: std::collections::BTreeSet<u16>,
+    /// Endpoints of peers that report only on change, so their silence is
+    /// normal. They become unreachable only through a network
+    /// membership event (leave or retirement), never through quiet time.
+    quiet: std::collections::BTreeSet<u16>,
 }
 impl Samples {
     pub fn new() -> Self {
@@ -201,7 +205,24 @@ impl Samples {
             .checked_add(1)
             .expect("observation revision exhausted");
     }
+    /// Mark endpoints whose peer reports only on change; see `quiet`.
+    pub fn set_quiet(&mut self, endpoints: impl IntoIterator<Item = u16>) {
+        self.quiet.extend(endpoints);
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .expect("observation revision exhausted");
+    }
+    pub fn is_quiet(&self, endpoint: u16) -> bool {
+        self.quiet.contains(&endpoint)
+    }
     pub fn reachable(&self, endpoint: u16, now: Instant, freshness: Duration) -> bool {
+        if self.quiet.contains(&endpoint) {
+            // Invalidation already discarded everything older than the event,
+            // so anything left was heard after the peer last (re)joined.
+            return self.activity.contains_key(&endpoint)
+                || self.values.keys().any(|&(ep, _, _)| ep == endpoint);
+        }
         if self.source_driven.contains(&endpoint) {
             return !self.unknown.contains(&endpoint)
                 && self.values.keys().any(|&(ep, _, _)| ep == endpoint);
@@ -217,11 +238,16 @@ impl Samples {
             .any(|(&(ep, _, _), sample)| ep == endpoint && sample.received + freshness > now)
     }
     pub(crate) fn activity_deadline(&self, now: Instant, freshness: Duration) -> Option<Instant> {
-        let explicit = self.activity.values().copied();
+        let explicit = self
+            .activity
+            .iter()
+            .filter(|(ep, _)| !self.quiet.contains(ep))
+            .map(|(_, &at)| at);
         let inferred = self.values.iter().filter_map(|(&(ep, _, _), sample)| {
             (!self.activity.contains_key(&ep)
                 && !self.invalidated.contains_key(&ep)
-                && !self.source_driven.contains(&ep))
+                && !self.source_driven.contains(&ep)
+                && !self.quiet.contains(&ep))
             .then_some(sample.received)
         });
         explicit
