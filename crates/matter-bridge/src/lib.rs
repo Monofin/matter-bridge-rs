@@ -571,6 +571,14 @@ fn checked_endpoints<'a>(
             && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid instance ID"
     );
+    check_endpoints(kinds, features)?;
+    Ok(model::endpoints(kinds, features))
+}
+
+/// Check the configured endpoints and their physical evidence before serving.
+/// Offline configuration checks run this too, so a manifest that cannot serve
+/// fails before the radio is handed over.
+pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures) -> Result<()> {
     ensure!(
         !kinds.is_empty() && kinds.keys().all(|ep| (2..=0xfffe).contains(ep)),
         "invalid bridged endpoints"
@@ -604,7 +612,6 @@ fn checked_endpoints<'a>(
         )),
         "lighting feature requires a bound light or plug-in endpoint"
     );
-    let endpoints = model::endpoints(kinds, features);
     ensure!(
         features
             .identification
@@ -680,12 +687,17 @@ fn checked_endpoints<'a>(
         ) {
             ensure!(
                 features.lighting.contains(id),
-                "dimmable Matter endpoints require physical Lighting services"
+                "dimmable Matter endpoint {id} requires physical Lighting services: its interview \
+                 lacks typed OnOff values, writable access or received commands. A record copied \
+                 from another bridge needs a radio interview (--adopt with a candidate list)"
             );
             ensure!(
-                features.identification.contains_key(id)
-                    && features.identification_effects.contains(id),
-                "dimmable Matter endpoints require Identify and TriggerEffect evidence"
+                features.identification.contains_key(id),
+                "dimmable Matter endpoint {id} requires an \"identify\" presentation, such as \"light_output\""
+            );
+            ensure!(
+                features.identification_effects.contains(id),
+                "dimmable Matter endpoint {id} requires interviewed Identify TriggerEffect evidence"
             );
         }
         if let Kind::DeviceConfiguration(mask) = kind {
@@ -823,7 +835,7 @@ fn checked_endpoints<'a>(
             ),
         "invalid voltage calibration"
     );
-    Ok(endpoints)
+    Ok(())
 }
 
 #[inline(never)]
@@ -1061,4 +1073,25 @@ pub(crate) fn boxed_future<'a, F: Future + 'a>(
     make: impl FnOnce() -> F,
 ) -> std::pin::Pin<Box<dyn Future<Output = F::Output> + 'a>> {
     Box::pin(make())
+}
+
+#[cfg(test)]
+mod endpoint_check_tests {
+    use super::*;
+
+    #[test]
+    fn dimmable_endpoints_need_lighting_and_identify_evidence_before_serving() {
+        let kinds = BTreeMap::from([(4, Kind::DimmableLight)]);
+        let mut features = EndpointFeatures::default();
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(error.contains("endpoint 4 requires physical Lighting services"), "{error}");
+        features.lighting.insert(4);
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(error.contains("\"identify\" presentation"), "{error}");
+        features.identification.insert(4, Presentation::LightOutput);
+        let error = check_endpoints(&kinds, &features).unwrap_err().to_string();
+        assert!(error.contains("TriggerEffect"), "{error}");
+        features.identification_effects.insert(4);
+        check_endpoints(&kinds, &features).unwrap();
+    }
 }
