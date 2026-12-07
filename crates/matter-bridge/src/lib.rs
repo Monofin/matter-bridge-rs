@@ -1,5 +1,22 @@
 //! Native Matter projection of a temperature observation stream from any backend.
 #![recursion_limit = "256"]
+// With cluster families left out, their (still compiled) types go unused.
+#![cfg_attr(
+    not(all(
+        feature = "lighting",
+        feature = "covers",
+        feature = "climate",
+        feature = "energy",
+        feature = "air",
+        feature = "measurements",
+        feature = "buttons",
+        feature = "radar",
+        feature = "battery",
+        feature = "modes",
+        feature = "configuration"
+    )),
+    allow(dead_code, unused_imports, unused_variables)
+)]
 mod air;
 mod battery;
 mod stable_waker;
@@ -309,6 +326,37 @@ impl Kind {
             _ => None,
         }
     }
+    /// Whether this build carries the handlers this kind needs.
+    pub fn available(self) -> bool {
+        match self {
+            Self::Contact | Self::WaterLeak | Self::Occupancy(_) => true,
+            Self::ModeSelect => cfg!(feature = "modes"),
+            Self::DeviceConfiguration(_) => cfg!(feature = "configuration"),
+            Self::SoilMoisture(_)
+            | Self::Temperature
+            | Self::Humidity
+            | Self::Illuminance
+            | Self::Pressure
+            | Self::Flow => cfg!(feature = "measurements"),
+            Self::HeatThermostat(_) | Self::Thermostat(_) | Self::Fan(_) => {
+                cfg!(feature = "climate")
+            }
+            Self::AcActivePower(_)
+            | Self::AcVoltage(_)
+            | Self::CumulativeImportedEnergy(_)
+            | Self::CumulativeExportedEnergy(_)
+            | Self::ElectricalMeasurement(_) => cfg!(feature = "energy"),
+            Self::Air(_) => cfg!(feature = "air"),
+            Self::PositionAwareCover(_) => cfg!(feature = "covers"),
+            Self::Button => cfg!(feature = "buttons"),
+            Self::OnOffLight
+            | Self::DimmableLight
+            | Self::ColorTemperatureLight(_)
+            | Self::ExtendedColorLight(_)
+            | Self::DimmableOutlet
+            | Self::Outlet => cfg!(feature = "lighting"),
+        }
+    }
     pub fn cluster(self) -> u32 {
         match self {
             Self::DeviceConfiguration(_) => configuration::CLUSTER_ID,
@@ -526,6 +574,21 @@ fn checked_endpoints<'a>(
     ensure!(
         !kinds.is_empty() && kinds.keys().all(|ep| (2..=0xfffe).contains(ep)),
         "invalid bridged endpoints"
+    );
+    ensure!(
+        kinds.values().all(|kind| kind.available())
+            && (cfg!(feature = "modes") || features.modes.is_empty())
+            && (cfg!(feature = "radar") || features.radar.is_empty())
+            && (cfg!(feature = "lighting") || features.lighting.is_empty())
+            && (cfg!(feature = "battery") || features.batteries.is_empty())
+            && (cfg!(feature = "measurements") || features.measurements.is_empty())
+            && (cfg!(feature = "energy")
+                || features.meters.is_empty()
+                    && features.voltages.is_empty()
+                    && features.power_modes.is_empty())
+            && (cfg!(feature = "air") || features.concentrations.is_empty())
+            && (cfg!(feature = "covers") || features.cover_mode_masks.is_empty()),
+        "endpoint needs a cluster family this build leaves out"
     );
     ensure!(
         features.lighting.iter().all(|id| matches!(

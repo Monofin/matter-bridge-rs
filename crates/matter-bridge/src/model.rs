@@ -737,59 +737,136 @@ pub fn handlers<'a>(
     );
     #[cfg(not(feature = "groups-scenes"))]
     let group_scenes = EmptyHandler;
-    (
-        Node::new(endpoints),
-        EmptyHandler
-            .chain(|e,c| e>=2 && c == crate::configuration::CLUSTER_ID,
-                crate::configuration::Configuration { view: view.clone(), kinds, requests: requests.clone() })
-            .chain(
-                |ep,c| ep >= 2 && c == 0x50,
-                mode_select::HandlerAsyncAdaptor(crate::modes::Modes { view:view.clone(), definitions:modes, requests:requests.clone() }),
-            )
-            .chain(
-                |ep,c| ep >= 2 && (c == 0x0004 || c == 0x0062),
-                group_scenes,
-            )
-            .chain(
-                |ep,c| ep >= 2 && c == 0x2f,
-                Async(rs_matter::dm::clusters::decl::power_source::HandlerAdaptor(crate::battery::PowerSource {
-                    view: view.clone(), batteries,
-                })),
-            )
-            .chain(
-                |ep,c| ep >= 2 && c==IDENTIFY.id,
-                rs_matter::dm::ChainedHandler::new_with_matcher(
-                    move |ep: u16, _: u32| features.local_identify.contains(&ep),
-                    Async(identify::HandlerAdaptor(local_identify)),
-                    identify::HandlerAsyncAdaptor(Identify {
-                        methods: identify_types, input: input.clone(), requests: requests.clone(),
-                        version: Dataver::new_rand(&mut rng), freshness,
-                    }),
-                ),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Basic::CLUSTER.id,
-                Async(basic::HandlerAdaptor(Basic {
-                    labels: std::cell::RefCell::new(labels),
-                    names,
-                    unique_ids: &features.unique_ids,
-                    view: view.clone(),
-                    input:input.clone(),
-                    kinds,
-                    instance,
-                    freshness,
-                })),
-            )
-            .chain(|e,c| e>=2 && c==power_topology::FULL_CLUSTER.id,Async(power_topology::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
-            .chain(|e,c| e>=2 && c==electrical_power::FULL_CLUSTER.id,Async(electrical_power::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
-            .chain(|e,c| e>=2 && c==electrical_energy::FULL_CLUSTER.id,Async(electrical_energy::HandlerAdaptor(Electrical{view:view.clone(),kinds,meters,voltages,power_modes})))
-            .chain(|e,c| e >= 2 && c == air_quality::FULL_CLUSTER.id, Async(air_quality::HandlerAdaptor(Overall(view.clone()))))
-            .chain(|e,c| e >= 2 && c == co::FULL_CLUSTER.id, Async(co::HandlerAdaptor(Concentration(view.clone()))))
-            .chain(|e,c| e >= 2 && c == co2::FULL_CLUSTER.id, Async(co2::HandlerAdaptor(Concentration(view.clone()))))
-            .chain(|e,c| e >= 2 && c == no2::FULL_CLUSTER.id, Async(no2::HandlerAdaptor(Concentration(view.clone()))))
-            .chain(|e,c| e >= 2 && c == ozone::FULL_CLUSTER.id, Async(ozone::HandlerAdaptor(Concentration(view.clone()))))
-            .chain(|e,c| e >= 2 && c == hcho::FULL_CLUSTER.id, Async(hcho::HandlerAdaptor(Concentration(view.clone()))))
-            .chain(|e,c| e >= 2 && c == pm25::FULL_CLUSTER.id, Async(pm25::HandlerAdaptor(Concentration(view.clone()))))
+    let h = EmptyHandler;
+    #[cfg(feature = "configuration")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == crate::configuration::CLUSTER_ID,
+        crate::configuration::Configuration {
+            view: view.clone(),
+            kinds,
+            requests: requests.clone(),
+        },
+    );
+    #[cfg(feature = "modes")]
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == 0x50,
+        mode_select::HandlerAsyncAdaptor(crate::modes::Modes {
+            view: view.clone(),
+            definitions: modes,
+            requests: requests.clone(),
+        }),
+    );
+    let h = h.chain(
+        |ep, c| ep >= 2 && (c == 0x0004 || c == 0x0062),
+        group_scenes,
+    );
+    #[cfg(feature = "battery")]
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == 0x2f,
+        Async(rs_matter::dm::clusters::decl::power_source::HandlerAdaptor(
+            crate::battery::PowerSource {
+                view: view.clone(),
+                batteries,
+            },
+        )),
+    );
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == IDENTIFY.id,
+        rs_matter::dm::ChainedHandler::new_with_matcher(
+            move |ep: u16, _: u32| features.local_identify.contains(&ep),
+            Async(identify::HandlerAdaptor(local_identify)),
+            identify::HandlerAsyncAdaptor(Identify {
+                methods: identify_types,
+                input: input.clone(),
+                requests: requests.clone(),
+                version: Dataver::new_rand(&mut rng),
+                freshness,
+            }),
+        ),
+    );
+    let h = h.chain(
+        |e, c| e >= 2 && c == Basic::CLUSTER.id,
+        Async(basic::HandlerAdaptor(Basic {
+            labels: std::cell::RefCell::new(labels),
+            names,
+            unique_ids: &features.unique_ids,
+            view: view.clone(),
+            input: input.clone(),
+            kinds,
+            instance,
+            freshness,
+        })),
+    );
+    #[cfg(feature = "energy")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == power_topology::FULL_CLUSTER.id,
+        Async(power_topology::HandlerAdaptor(Electrical {
+            view: view.clone(),
+            kinds,
+            meters,
+            voltages,
+            power_modes,
+        })),
+    );
+    #[cfg(feature = "energy")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == electrical_power::FULL_CLUSTER.id,
+        Async(electrical_power::HandlerAdaptor(Electrical {
+            view: view.clone(),
+            kinds,
+            meters,
+            voltages,
+            power_modes,
+        })),
+    );
+    #[cfg(feature = "energy")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == electrical_energy::FULL_CLUSTER.id,
+        Async(electrical_energy::HandlerAdaptor(Electrical {
+            view: view.clone(),
+            kinds,
+            meters,
+            voltages,
+            power_modes,
+        })),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == air_quality::FULL_CLUSTER.id,
+        Async(air_quality::HandlerAdaptor(Overall(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == co::FULL_CLUSTER.id,
+        Async(co::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == co2::FULL_CLUSTER.id,
+        Async(co2::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == no2::FULL_CLUSTER.id,
+        Async(no2::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == ozone::FULL_CLUSTER.id,
+        Async(ozone::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == hcho::FULL_CLUSTER.id,
+        Async(hcho::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "air")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == pm25::FULL_CLUSTER.id,
+        Async(pm25::HandlerAdaptor(Concentration(view.clone()))),
+    );
+    #[cfg(feature = "covers")]
+    let h = h
             .chain(
                 |ep,cluster| ep>=2 && cluster==window_covering::FULL_CLUSTER.id,
                 rs_matter::dm::ChainedHandler::new_with_matcher(
@@ -801,101 +878,180 @@ pub fn handlers<'a>(
                         window_covering::HandlerAsyncAdaptor(WindowCover::<false>{mode_masks:cover_mode_masks,kinds,view:view.clone(),requests:requests.clone()}),
                     ),
                 ),
-            )
-            .chain(
-                |e,c| e>=2 && c==Soil::CLUSTER.id,
-                Async(soil_measurement::HandlerAdaptor(Soil{view:view.clone(),kinds})),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Temperature::CLUSTER.id,
-                Async(temp::HandlerAdaptor(Temperature(view.clone()))),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Humidity::CLUSTER.id,
-                Async(humidity::HandlerAdaptor(Humidity(view.clone()))),
-            )
-            .chain(
-                |ep, c| ep >= 2 && c == BooleanState::CLUSTER.id,
-                Async(boolean_state::HandlerAdaptor(BooleanState(view.clone()))),
-            )
-            .chain(
-                |ep,c| ep >= 2 && c == 0x80,
-                rs_matter::dm::clusters::decl::boolean_state_configuration::HandlerAsyncAdaptor(crate::radar::Radar {view:view.clone(), settings:radar, requests:requests.clone()}),
-            )
-            .chain(
-                |ep,c| ep >= 2 && c == 0x406,
-                rs_matter::dm::ChainedHandler::new_with_matcher(
-                    move |ep:u16,_:u32| radar.contains_key(&ep),
-                    occupancy_sensing::HandlerAsyncAdaptor(crate::radar::Radar {view:view.clone(), settings:radar, requests:requests.clone()}),
-                    Async(occupancy_sensing::HandlerAdaptor(Occupancy(view.clone(), kinds))),
-                ),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Pressure::CLUSTER.id,
-                Async(pressure::HandlerAdaptor(Pressure(view.clone()))),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Illuminance::CLUSTER.id,
-                Async(illuminance::HandlerAdaptor(Illuminance(view.clone()))),
-            )
-            .chain(
-                |e,c| e>=2 && c==Color::CLUSTER.id,
-                color_control::HandlerAsyncAdaptor(Color{view:view.clone(),requests:requests.clone(),kinds,input:input.clone(),freshness}),
-            )
-            .chain(
-                |e,c| e>=2 && c==Level::<false>::CLUSTER.id,
-                rs_matter::dm::ChainedHandler::new_with_matcher(
-                    move |ep:u16,_:u32| lighting.contains(&ep),
-                    level_control::HandlerAsyncAdaptor(Level::<true>{view:view.clone(),requests:requests.clone(),input:input.clone(),freshness}),
-                    level_control::HandlerAsyncAdaptor(Level::<false>{view:view.clone(),requests:requests.clone(),input:input.clone(),freshness}),
-                ),
-            )
-            .chain(
-                |e,c| e>=2 && c==thermostat::FULL_CLUSTER.id,
-                thermostat::HandlerAsyncAdaptor(Thermostat { kinds, input:input.clone(), requests:requests.clone(), freshness, version:Dataver::new_rand(&mut rng) }),
-            )
-            .chain(
-                |e,c| e>=2 && c==fan_control::FULL_CLUSTER.id,
-                fan_control::HandlerAsyncAdaptor(Fan { kinds, input:input.clone(), requests:requests.clone(),
-                    freshness, version:Dataver::new_rand(&mut rng), intents:Default::default(), writing:tokio::sync::Mutex::new(()) }),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Power::<false>::CLUSTER.id,
-                rs_matter::dm::ChainedHandler::new_with_matcher(
-                    move |ep:u16,_:u32| lighting.contains(&ep),
-                    on_off::HandlerAsyncAdaptor(Power::<true>{view:view.clone(),requests:requests.clone(),input:input.clone(),freshness}),
-                    on_off::HandlerAsyncAdaptor(Power::<false>{view:view.clone(),requests:requests.clone(),input:input.clone(),freshness}),
-                ),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Switch::CLUSTER.id,
-                Async(switch::HandlerAdaptor(Switch {
-                    events: tokio::sync::Mutex::new(gestures),
-                    version: Dataver::new_rand(&mut rng),
-                })),
-            )
-            .chain(
-                |e, c| e >= 2 && c == Flow::CLUSTER.id,
-                Async(flow::HandlerAdaptor(Flow(view))),
-            )
-            // The last link is matched first, and each link a request passes is
-            // a stack frame: keep the root node (commissioning, CASE, ACL) and
-            // Descriptor, which every controller reads, at the front.
-            .chain(
-                |e, c| e >= 2 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new(Dataver::new_rand(&mut rng)).adapt()),
-            )
-            .chain(
-                |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
-                Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rng)).adapt()),
-            )
-            .chain(
-                |e, _| e == 0,
-                Async(MatterStack::<HEAP, EthNetwork>::root_handler(
-                    matter,
-                    &(),
-                    rng,
-                )),
-            ),
-    )
+            );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Soil::CLUSTER.id,
+        Async(soil_measurement::HandlerAdaptor(Soil {
+            view: view.clone(),
+            kinds,
+        })),
+    );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Temperature::CLUSTER.id,
+        Async(temp::HandlerAdaptor(Temperature(view.clone()))),
+    );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Humidity::CLUSTER.id,
+        Async(humidity::HandlerAdaptor(Humidity(view.clone()))),
+    );
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == BooleanState::CLUSTER.id,
+        Async(boolean_state::HandlerAdaptor(BooleanState(view.clone()))),
+    );
+    #[cfg(feature = "radar")]
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == 0x80,
+        rs_matter::dm::clusters::decl::boolean_state_configuration::HandlerAsyncAdaptor(
+            crate::radar::Radar {
+                view: view.clone(),
+                settings: radar,
+                requests: requests.clone(),
+            },
+        ),
+    );
+    #[cfg(feature = "radar")]
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == 0x406,
+        rs_matter::dm::ChainedHandler::new_with_matcher(
+            move |ep: u16, _: u32| radar.contains_key(&ep),
+            occupancy_sensing::HandlerAsyncAdaptor(crate::radar::Radar {
+                view: view.clone(),
+                settings: radar,
+                requests: requests.clone(),
+            }),
+            Async(occupancy_sensing::HandlerAdaptor(Occupancy(
+                view.clone(),
+                kinds,
+            ))),
+        ),
+    );
+    #[cfg(not(feature = "radar"))]
+    let h = h.chain(
+        |ep, c| ep >= 2 && c == 0x406,
+        Async(occupancy_sensing::HandlerAdaptor(Occupancy(
+            view.clone(),
+            kinds,
+        ))),
+    );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Pressure::CLUSTER.id,
+        Async(pressure::HandlerAdaptor(Pressure(view.clone()))),
+    );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Illuminance::CLUSTER.id,
+        Async(illuminance::HandlerAdaptor(Illuminance(view.clone()))),
+    );
+    #[cfg(feature = "lighting")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Color::CLUSTER.id,
+        color_control::HandlerAsyncAdaptor(Color {
+            view: view.clone(),
+            requests: requests.clone(),
+            kinds,
+            input: input.clone(),
+            freshness,
+        }),
+    );
+    #[cfg(feature = "lighting")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Level::<false>::CLUSTER.id,
+        rs_matter::dm::ChainedHandler::new_with_matcher(
+            move |ep: u16, _: u32| lighting.contains(&ep),
+            level_control::HandlerAsyncAdaptor(Level::<true> {
+                view: view.clone(),
+                requests: requests.clone(),
+                input: input.clone(),
+                freshness,
+            }),
+            level_control::HandlerAsyncAdaptor(Level::<false> {
+                view: view.clone(),
+                requests: requests.clone(),
+                input: input.clone(),
+                freshness,
+            }),
+        ),
+    );
+    #[cfg(feature = "climate")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == thermostat::FULL_CLUSTER.id,
+        thermostat::HandlerAsyncAdaptor(Thermostat {
+            kinds,
+            input: input.clone(),
+            requests: requests.clone(),
+            freshness,
+            version: Dataver::new_rand(&mut rng),
+        }),
+    );
+    #[cfg(feature = "climate")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == fan_control::FULL_CLUSTER.id,
+        fan_control::HandlerAsyncAdaptor(Fan {
+            kinds,
+            input: input.clone(),
+            requests: requests.clone(),
+            freshness,
+            version: Dataver::new_rand(&mut rng),
+            intents: Default::default(),
+            writing: tokio::sync::Mutex::new(()),
+        }),
+    );
+    #[cfg(feature = "lighting")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Power::<false>::CLUSTER.id,
+        rs_matter::dm::ChainedHandler::new_with_matcher(
+            move |ep: u16, _: u32| lighting.contains(&ep),
+            on_off::HandlerAsyncAdaptor(Power::<true> {
+                view: view.clone(),
+                requests: requests.clone(),
+                input: input.clone(),
+                freshness,
+            }),
+            on_off::HandlerAsyncAdaptor(Power::<false> {
+                view: view.clone(),
+                requests: requests.clone(),
+                input: input.clone(),
+                freshness,
+            }),
+        ),
+    );
+    #[cfg(feature = "buttons")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Switch::CLUSTER.id,
+        Async(switch::HandlerAdaptor(Switch {
+            events: tokio::sync::Mutex::new(gestures),
+            version: Dataver::new_rand(&mut rng),
+        })),
+    );
+    #[cfg(feature = "measurements")]
+    let h = h.chain(
+        |e, c| e >= 2 && c == Flow::CLUSTER.id,
+        Async(flow::HandlerAdaptor(Flow(view))),
+    );
+    // The last link is matched first, and each link a request passes is a
+    // stack frame: keep the root node (commissioning, CASE, ACL) and
+    // Descriptor, which every controller reads, at the front.
+    let h = h.chain(
+        |e, c| e >= 2 && c == desc::DescHandler::CLUSTER.id,
+        Async(desc::DescHandler::new(Dataver::new_rand(&mut rng)).adapt()),
+    );
+    let h = h.chain(
+        |e, c| e == 1 && c == desc::DescHandler::CLUSTER.id,
+        Async(desc::DescHandler::new_aggregator(Dataver::new_rand(&mut rng)).adapt()),
+    );
+    let h = h.chain(
+        |e, _| e == 0,
+        Async(MatterStack::<HEAP, EthNetwork>::root_handler(
+            matter,
+            &(),
+            rng,
+        )),
+    );
+    #[cfg(not(feature = "buttons"))]
+    drop(gestures);
+    (Node::new(endpoints), h)
 }

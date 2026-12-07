@@ -6,8 +6,9 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [features]
-default = ["groups-scenes"]
+default = ["groups-scenes", "all-clusters"]
 groups-scenes = ["matter-bridge/groups-scenes"]
+all-clusters = ["matter-bridge/all-clusters"]
 
 [dependencies]
 matter-bridge = { path = "../matter-bridge", default-features = false }

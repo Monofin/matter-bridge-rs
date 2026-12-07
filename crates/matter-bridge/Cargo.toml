@@ -10,7 +10,24 @@ license = "(MIT OR Apache-2.0) AND Apache-2.0"
 # strict fabric storage are chosen by each bridge on its own rs-matter and
 # rs-matter-node-core dependencies; Cargo unifies them into this build.
 [features]
-default = ["groups-scenes"]
+default = ["groups-scenes", "all-clusters"]
+# Cluster families. Descriptor, Bridged Basic Information, Identify, Boolean
+# State and Occupancy are always built. A bridge that leaves a family out
+# refuses endpoints that need it and does not carry its handlers, which keeps
+# code size and, more importantly, peak stack down (every handler in the
+# chain widens the dispatch frames).
+all-clusters = ["lighting", "covers", "climate", "energy", "air", "measurements", "buttons", "radar", "battery", "modes", "configuration"]
+lighting = []
+covers = []
+climate = []
+energy = []
+air = []
+measurements = []
+buttons = []
+radar = []
+battery = []
+modes = []
+configuration = []
 # Matter Groups and Scenes Management on bridged lights and plugs. The scene
 # store needs the 32 KiB KV buffer and bridge groups need 128 member endpoints.
 groups-scenes = [
