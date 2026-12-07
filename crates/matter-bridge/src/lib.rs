@@ -391,6 +391,9 @@ pub struct EndpointFeatures {
     pub labels: BTreeMap<u16, String>,
     /// Zigbee Basic manufacturer and model names, exposed as bridged VendorName and ProductName.
     pub names: BTreeMap<u16, (String, String)>,
+    /// Bridged SerialNumber: the Zigbee IEEE address and source endpoint, so a controller can match
+    /// an accessory to the device it replaced. UniqueID stays the commissioned identity.
+    pub serials: BTreeMap<u16, String>,
     pub modes: BTreeMap<u16, modes::Definition>,
     pub radar: BTreeMap<u16, radar::Settings>,
     pub lighting: std::collections::BTreeSet<u16>,
