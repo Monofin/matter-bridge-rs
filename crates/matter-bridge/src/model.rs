@@ -498,7 +498,7 @@ impl basic::ClusterHandler for Basic<'_> {
         }
         // Preserve endpoint 2's already commissioned identity. Limit the total to 32 bytes.
         let suffix = format!("-{ep:x}");
-        let prefix = 28.min(32 - suffix.len());
+        let prefix = 28.min(32 - suffix.len()).min(self.instance.len());
         Ok(b.set(&format!("{}{}", &self.instance[..prefix], suffix))?)
     }
     fn handle_keep_active(

@@ -61,7 +61,6 @@ use rs_matter::{
     stack::{MatterStack, eth::EthernetDriver},
     utils::init::InitMaybeUninit,
 };
-use static_cell::StaticCell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -382,7 +381,7 @@ pub struct Instance<'a> {
 const HEAP: usize = 512 * 1024;
 
 /// What the bridge runs on: its fabric store, network and root identity.
-pub struct Platform<S, N> {
+pub struct Platform<'a, S, N> {
     /// Matter fabric, ACL and bridge settings storage.
     pub store: S,
     /// Becomes true when a durable write failed; serving then stops so the
@@ -392,14 +391,14 @@ pub struct Platform<S, N> {
     /// Root Basic Information. `None` presents vendor "zigbee-matter-rs",
     /// `Instance::bridge_name` as product and device name, and this crate's
     /// version, as zigbee-matter-rs always has.
-    pub basic_info: Option<&'static BasicInfoConfig<'static>>,
+    pub basic_info: Option<&'a BasicInfoConfig<'a>>,
 }
 
-/// Run one development-attested bridge per process on the given platform. The
-/// caller owns shutdown.
+/// Run one development-attested bridge on the given platform until it fails.
+/// The caller owns shutdown and may serve again in the same process afterwards.
 pub async fn serve_on<S: KvBlobStore, N: EthernetDriver>(
     settings: Instance<'_>,
-    platform: Platform<S, N>,
+    platform: Platform<'_, S, N>,
     kinds: &BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
     rx: watch::Receiver<Samples>,
@@ -415,14 +414,13 @@ pub async fn serve_on<S: KvBlobStore, N: EthernetDriver>(
 
 async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
     settings: Instance<'_>,
-    platform: Platform<S, N>,
+    platform: Platform<'_, S, N>,
     kinds: &BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
     rx: watch::Receiver<Samples>,
     gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
     requests: tokio::sync::mpsc::Sender<Request>,
 ) -> Result<()> {
-    static STACK: StaticCell<MatterStack<HEAP, EthNetwork>> = StaticCell::new();
     let comm = BasicCommData {
         password: Spake2pVerifierPassword::new_from_ref(Spake2pVerifierPasswordRef::new(
             &settings.passcode.to_le_bytes(),
@@ -881,26 +879,26 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
             ep.clusters = list;
         }
     }
-    let details = match platform.basic_info {
-        Some(details) => details,
-        None => Box::leak(Box::new(BasicInfoConfig {
-            vendor_name: "zigbee-matter-rs",
-            product_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
-            sw_ver_str: env!("CARGO_PKG_VERSION"),
-            device_name: Box::leak(settings.bridge_name.to_owned().into_boxed_str()),
-            serial_no: Box::leak(settings.instance_id.to_owned().into_boxed_str()),
-            ..TEST_DEV_DET
-        })),
+    let default_details = BasicInfoConfig {
+        vendor_name: "zigbee-matter-rs",
+        product_name: settings.bridge_name,
+        sw_ver_str: env!("CARGO_PKG_VERSION"),
+        device_name: settings.bridge_name,
+        serial_no: settings.instance_id,
+        ..TEST_DEV_DET
     };
-    let stack = STACK
-        .try_uninit()
-        .ok_or_else(|| anyhow::anyhow!("Matter instance already initialized in this process"))?
-        .init_with(MatterStack::init_with_port(
-            details,
-            DevCommData::Passcode(comm),
-            &TEST_DEV_ATT,
-            settings.matter_port,
-        ));
+    let details = platform.basic_info.unwrap_or(&default_details);
+    // Built in place on the heap, per call: a supervisor may serve again after
+    // a failure without restarting the process.
+    let mut space = Box::<MatterStack<HEAP, EthNetwork>>::new_uninit();
+    space.init_with(MatterStack::init_with_port(
+        details,
+        DevCommData::Passcode(comm),
+        &TEST_DEV_ATT,
+        settings.matter_port,
+    ));
+    // SAFETY: init_with completed and initialized the entire boxed stack.
+    let stack = unsafe { space.assume_init() };
     let mut store = platform.store;
     let storage_failed = async {
         match platform.storage_failed {
