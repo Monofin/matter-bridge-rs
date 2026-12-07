@@ -1,0 +1,9 @@
+[workspace]
+members = ["crates/matter-bridge"]
+resolver = "3"
+exclude = ["vendor/rs-matter-node-core"]
+
+# Every consumer must repeat this patch in its own workspace root: Cargo ignores
+# [patch] sections of dependencies.
+[patch."https://github.com/project-chip/rs-matter"]
+rs-matter-node-core = { path = "vendor/rs-matter-node-core" }
