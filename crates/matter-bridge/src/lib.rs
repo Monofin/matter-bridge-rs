@@ -443,6 +443,17 @@ pub struct Platform<'a, S, N> {
     /// `Instance::bridge_name` as product and device name, and this crate's
     /// version, as zigbee-matter-rs always has.
     pub basic_info: Option<&'a BasicInfoConfig<'a>>,
+    /// Where the endpoint composition fingerprint is kept between starts, so
+    /// a changed composition bumps ConfigurationVersion. `None` never bumps it.
+    pub composition: Option<&'a dyn CompositionRecord>,
+}
+
+/// Durable record of the last served endpoint composition (see [`Platform`]).
+pub trait CompositionRecord {
+    /// The fingerprint recorded by the last start that bumped, if any.
+    fn previous(&self) -> Option<String>;
+    /// Record `fingerprint` durably (replace atomically where possible).
+    fn record(&self, fingerprint: &str) -> std::io::Result<()>;
 }
 
 /// Run one development-attested bridge on the given platform until it fails.
@@ -531,6 +542,9 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
     let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     boxed_future(|| stack.startup(&crypto, &mut store)).await?;
+    if let Some(record) = platform.composition {
+        announce_composition(stack.matter(), stack.kv(&mut store), record, &endpoints, kinds);
+    }
     eprintln!(
         "Matter operational fabrics: {}",
         stack.matter().with_state(|s| s.fabrics.iter().count())
@@ -562,6 +576,67 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
 }
 
 type Attributes = Vec<rs_matter::dm::Attribute>;
+
+/// Controllers cache each bridged endpoint's composition. When device types,
+/// clusters or features change (a dimmable light gaining colour temperature),
+/// ConfigurationVersion tells them to read it again without re-pairing.
+#[inline(never)]
+fn announce_composition<K: rs_matter::persist::KvBlobStoreAccess>(
+    matter: &rs_matter::Matter<'_>,
+    kv: K,
+    record: &dyn CompositionRecord,
+    endpoints: &[rs_matter::dm::Endpoint<'_>],
+    kinds: &BTreeMap<u16, Kind>,
+) {
+    let composition = composition_fingerprint(endpoints, kinds);
+    let previous = record.previous();
+    if previous.as_deref().map(str::trim) == Some(composition.as_str()) {
+        return;
+    }
+    // Advisory only: a failure here must never stop the bridge serving.
+    // No record yet (first start, or an older release): bump once, since
+    // the composition may already differ from what controllers saw.
+    match matter.bump_configuration_version(kv, &NoSubscribers) {
+        Ok(version) => {
+            eprintln!("Endpoint composition changed: ConfigurationVersion {version}");
+            if let Err(e) = record.record(&composition) {
+                eprintln!("Could not record the endpoint composition: {e}");
+            }
+        }
+        Err(e) => eprintln!("Endpoint composition changed; ConfigurationVersion bump failed: {e:?}"),
+    }
+}
+
+/// Nothing has subscribed before the data model runs.
+struct NoSubscribers;
+impl rs_matter::dm::AttrChangeNotifier for NoSubscribers {
+    fn notify_attr_changed(&self, _: u16, _: u32, _: u32) {}
+    fn notify_cluster_changed(&self, _: u16, _: u32) {}
+    fn notify_endpoint_changed(&self, _: u16) {}
+    fn notify_all_changed(&self) {}
+}
+
+/// A stable digest (FNV-1a) of what controllers cache about each endpoint.
+fn composition_fingerprint(
+    endpoints: &[rs_matter::dm::Endpoint<'_>],
+    kinds: &BTreeMap<u16, Kind>,
+) -> String {
+    let mut text = String::new();
+    for ep in endpoints {
+        text.push_str(&format!("{}:", ep.id));
+        for t in ep.device_types {
+            text.push_str(&format!("d{}.{},", t.dtype, t.drev));
+        }
+        for c in ep.clusters {
+            text.push_str(&format!("c{}.{}.{},", c.id, c.revision, c.feature_map));
+        }
+        text.push_str(&format!("k{:?};", kinds.get(&ep.id)));
+    }
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
 
 #[inline(never)]
 fn checked_endpoints<'a>(
@@ -1083,6 +1158,24 @@ pub(crate) fn boxed_future<'a, F: Future + 'a>(
 #[cfg(test)]
 mod endpoint_check_tests {
     use super::*;
+
+    #[test]
+    fn composition_fingerprint_follows_kinds_and_endpoints() {
+        let eps = [rs_matter::dm::Endpoint {
+            id: 5,
+            device_types: &[],
+            clusters: &[],
+            ..rs_matter::dm::Endpoint::new(5, &[], &[])
+        }];
+        let a = composition_fingerprint(&eps, &BTreeMap::from([(5, Kind::DimmableLight)]));
+        let b = composition_fingerprint(&eps, &BTreeMap::from([(5, Kind::Outlet)]));
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            composition_fingerprint(&eps, &BTreeMap::from([(5, Kind::DimmableLight)]))
+        );
+        assert_eq!(a.len(), 16);
+    }
 
     #[test]
     fn dimmable_endpoints_need_lighting_and_identify_evidence_before_serving() {

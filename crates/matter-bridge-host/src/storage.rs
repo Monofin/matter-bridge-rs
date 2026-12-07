@@ -11,6 +11,31 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The endpoint composition fingerprint, kept as `composition-fingerprint` in
+/// the fabric directory (the name zigbee-matter-rs has always used).
+pub struct CompositionFile {
+    path: PathBuf,
+}
+
+impl CompositionFile {
+    pub fn in_dir(dir: &Path) -> Self {
+        Self {
+            path: dir.join("composition-fingerprint"),
+        }
+    }
+}
+
+impl matter_bridge::CompositionRecord for CompositionFile {
+    fn previous(&self) -> Option<String> {
+        fs::read_to_string(&self.path).ok()
+    }
+    fn record(&self, fingerprint: &str) -> io::Result<()> {
+        let staged = self.path.with_extension("new");
+        fs::write(&staged, fingerprint)?;
+        fs::rename(&staged, &self.path)
+    }
+}
+
 pub struct FabricStore {
     root: PathBuf,
     _lock: File,

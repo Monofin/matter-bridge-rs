@@ -7,7 +7,7 @@ mod netif;
 mod storage;
 pub use matter_bridge::*;
 pub use netif::OnlyNetif;
-pub use storage::{FabricStore, verify_restored_state};
+pub use storage::{CompositionFile, FabricStore, verify_restored_state};
 
 use anyhow::Result;
 use rs_matter::{
@@ -52,6 +52,7 @@ pub async fn serve_with_features(
 ) -> Result<()> {
     let store = FabricStore::open(fabric_dir)?;
     let storage_failed = Some(store.failures());
+    let composition = CompositionFile::in_dir(fabric_dir);
     serve_on(
         settings,
         Platform {
@@ -59,6 +60,7 @@ pub async fn serve_with_features(
             storage_failed,
             network: std_network(None),
             basic_info: None,
+            composition: Some(&composition),
         },
         kinds,
         features,
