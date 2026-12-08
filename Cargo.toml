@@ -1,9 +1,12 @@
 [workspace]
 members = ["crates/matter-bridge", "crates/matter-bridge-host"]
 resolver = "3"
-exclude = ["vendor/rs-matter-node-core"]
+exclude = ["vendor/rs-matter-node-core", "vendor/rs-matter-im"]
 
 # Every consumer must repeat this patch in its own workspace root: Cargo ignores
 # [patch] sections of dependencies.
 [patch."https://github.com/project-chip/rs-matter"]
 rs-matter-node-core = { path = "vendor/rs-matter-node-core" }
+# Optional for consumers (see crates/matter-bridge/Cargo.toml); the crate's own
+# tests run with it, as zigbee-matter-rs does.
+rs-matter-im = { path = "vendor/rs-matter-im" }
