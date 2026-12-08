@@ -272,7 +272,10 @@ mod tests {
     }
     #[tokio::test]
     async fn a_scene_capture_waits_for_commands_answered_before_their_readback() {
-        use std::{pin::pin, task::{Context, Poll, Waker}};
+        use std::{
+            pin::pin,
+            task::{Context, Poll, Waker},
+        };
         let commands = Commands::new(mpsc::channel(1).0);
         let (first, first_rx) = tokio::sync::oneshot::channel::<u64>();
         let (second, second_rx) = tokio::sync::oneshot::channel::<u64>();
