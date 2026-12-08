@@ -22,6 +22,8 @@ jobs:
           cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml
           --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
           --lib -- --nocapture
+      - name: Vendored interaction model reporters
+        run: cargo test --locked --manifest-path vendor/rs-matter-im/Cargo.toml
   dependencies:
     name: Dependency policy
     runs-on: ubuntu-24.04
