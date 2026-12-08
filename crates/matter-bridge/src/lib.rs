@@ -569,7 +569,13 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     boxed_future(|| stack.startup(&crypto, &mut store)).await?;
     if let Some(record) = platform.composition {
-        announce_composition(stack.matter(), stack.kv(&mut store), record, &endpoints, kinds);
+        announce_composition(
+            stack.matter(),
+            stack.kv(&mut store),
+            record,
+            &endpoints,
+            kinds,
+        );
     }
     eprintln!(
         "Matter operational fabrics: {}",
@@ -629,7 +635,9 @@ fn announce_composition<K: rs_matter::persist::KvBlobStoreAccess>(
                 eprintln!("Could not record the endpoint composition: {e}");
             }
         }
-        Err(e) => eprintln!("Endpoint composition changed; ConfigurationVersion bump failed: {e:?}"),
+        Err(e) => {
+            eprintln!("Endpoint composition changed; ConfigurationVersion bump failed: {e:?}")
+        }
     }
 }
 
