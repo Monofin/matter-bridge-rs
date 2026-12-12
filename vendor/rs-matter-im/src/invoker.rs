@@ -32,7 +32,39 @@ use crate::encoding::{AttrResp, AttrStatus, CmdResp, CmdStatus, IMStatusCode};
 use crate::error::{Error, ErrorCode};
 use crate::tlv::{TLVElement, TLVWrite, TagType, ToTLV};
 use crate::transport::exchange::Exchange;
+use crate::utils::futures::{select, Either};
 use crate::utils::storage::WriteBuf;
+use crate::utils::timers::{Duration, Timer};
+
+use core::future::Future;
+use core::pin::pin;
+
+/// `MRP_STANDALONE_ACK_TIMEOUT` of the Matter Core spec's reliable messaging:
+/// a receiver whose response is not ready by then acknowledges the request on
+/// its own, so the sender stops retransmitting it.
+const MRP_STANDALONE_ACK_TIMEOUT_MS: u64 = 200;
+
+/// Run `work`, and acknowledge the request on `exchange` once
+/// [`MRP_STANDALONE_ACK_TIMEOUT_MS`] has passed without it finishing. A fast
+/// handler's response still carries the acknowledgement itself.
+async fn acknowledged_if_slow<F>(exchange: &mut Exchange<'_>, work: F) -> Result<(), Error>
+where
+    F: Future<Output = Result<(), Error>>,
+{
+    let mut work = pin!(work);
+    match select(
+        &mut work,
+        Timer::after(Duration::from_millis(MRP_STANDALONE_ACK_TIMEOUT_MS)),
+    )
+    .await
+    {
+        Either::First(result) => result,
+        Either::Second(()) => {
+            exchange.acknowledge().await?;
+            work.await
+        }
+    }
+}
 
 pub struct HandlerInvoker<'a, 'b, C> {
     exchange: &'b mut Exchange<'a>,
@@ -182,15 +214,15 @@ where
     }
 
     pub async fn write(&mut self, attr: &AttrDetails, data: &TLVElement<'_>) -> Result<(), Error> {
-        self.context
-            .handler()
-            .write(WriteContextInstance::new(
-                self.exchange.transaction_id(),
-                &self.context,
-                attr,
-                data,
-            ))
-            .await
+        let transaction_id = self.exchange.transaction_id();
+        let handler = self.context.handler();
+        let work = handler.write(WriteContextInstance::new(
+            transaction_id,
+            &self.context,
+            attr,
+            data,
+        ));
+        acknowledged_if_slow(self.exchange, work).await
     }
 
     /// Process one expanded invoke item.
@@ -265,17 +297,12 @@ where
         data: &TLVElement<'_>,
         tw: &mut WriteBuf<'_>,
     ) -> Result<(), Error> {
-        self.context
-            .handler()
-            .invoke(
-                InvokeContextInstance::new(
-                    self.exchange.transaction_id(),
-                    &self.context,
-                    cmd,
-                    data,
-                ),
-                InvokeReplyInstance::new(cmd, tw),
-            )
-            .await
+        let transaction_id = self.exchange.transaction_id();
+        let handler = self.context.handler();
+        let work = handler.invoke(
+            InvokeContextInstance::new(transaction_id, &self.context, cmd, data),
+            InvokeReplyInstance::new(cmd, tw),
+        );
+        acknowledged_if_slow(self.exchange, work).await
     }
 }
