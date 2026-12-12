@@ -76,3 +76,17 @@ acknowledged its last chunk. Nothing is logged unless that target is enabled
 
 The standalone Cargo.lock pins the dependency graph used by the separately run
 unit tests in CI. The application uses its root Cargo.lock.
+
+## Standalone acknowledgement of slow writes and invokes
+
+Upstream acknowledges an incoming request only by piggy-backing on its
+response, or when the sender retransmits (`MRP_STANDALONE_ACK_TIMEOUT_MS` is a
+TODO in `rs-matter-transport/src/mrp.rs`). A bridge whose handler waits for a
+device sends its response later than the sender's first retransmission, so
+every slow command went over the air twice: on the house bridge Apple Home
+repeated each held invoke after 0.55 s (packet capture, 2026-12-12).
+
+`HandlerInvoker::write` and `HandlerInvoker::invoke` now race the handler
+against the spec's 200 ms `MRP_STANDALONE_ACK_TIMEOUT` and send a standalone
+acknowledgement when it fires; a fast handler's response still carries the
+acknowledgement, so the common case sends nothing extra.
