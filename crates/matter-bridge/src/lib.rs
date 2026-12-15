@@ -65,7 +65,7 @@ pub use command_scope::{CommandPermit, Commands};
 mod scenes;
 #[cfg(feature = "groups-scenes")]
 mod scenes_core;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub use button::Gesture;
 pub use power::{CommandError, LightingCommand, Operation, PowerCommand, Receipt, Request};
 use rs_matter::{
@@ -769,6 +769,26 @@ pub(crate) fn shape(ep: &rs_matter::dm::Endpoint<'_>, kind: Option<&Kind>) -> St
     text
 }
 
+/// Whether endpoint `ep` keeps the device types and clusters controllers
+/// have cached when it goes from `before` to `after`: if not, it is a new
+/// device to them. This builds the endpoint's metadata twice, which stays
+/// allocated (see [`served_endpoints`]): use it to check a change, not on
+/// every report.
+pub fn same_shape(
+    ep: u16,
+    before: (Kind, &EndpointFeatures),
+    after: (Kind, &EndpointFeatures),
+) -> Result<bool> {
+    let shape_of = |(kind, features): (Kind, &EndpointFeatures)| -> Result<String> {
+        let endpoint = served_endpoints(&BTreeMap::from([(ep, kind)]), &features.only(ep))?
+            .into_iter()
+            .find(|e| e.id == ep)
+            .with_context(|| format!("endpoint {ep} has no metadata"))?;
+        Ok(shape(&endpoint, Some(&kind)))
+    };
+    Ok(shape_of(before)? == shape_of(after)?)
+}
+
 /// The shape of each served endpoint, by endpoint ID.
 fn shapes(
     endpoints: &[rs_matter::dm::Endpoint<'_>],
@@ -1356,6 +1376,16 @@ pub(crate) fn boxed_future<'a, F: Future + 'a>(
 #[cfg(test)]
 mod endpoint_check_tests {
     use super::*;
+
+    #[test]
+    fn a_new_name_keeps_the_shape_and_a_new_kind_does_not() {
+        let mut named = EndpointFeatures::default();
+        named.labels.insert(5, "Hall".into());
+        let none = EndpointFeatures::default();
+        assert!(same_shape(5, (Kind::OnOffLight, &none), (Kind::OnOffLight, &named)).unwrap());
+        assert!(!same_shape(5, (Kind::DimmableLight, &none), (Kind::OnOffLight, &none)).unwrap());
+        assert!(!same_shape(5, (Kind::Temperature, &none), (Kind::Pressure, &none)).unwrap());
+    }
 
     #[test]
     fn composition_fingerprint_follows_kinds_and_endpoints() {
