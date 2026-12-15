@@ -27,7 +27,7 @@ pub(crate) fn load_intents(
     kv: impl rs_matter::persist::KvBlobStoreAccess,
 ) -> Result<BTreeMap<u16, u8>, Error> {
     Ok(Persist::strict(kv)
-        .load(INTENTS_KEY, |buf| {
+        .load(INTENTS_KEY, |buf| -> Result<_, Error> {
             if buf.first() != Some(&1) || (buf.len() - 1) % 3 != 0 {
                 return Err(ErrorCode::InvalidData.into());
             }
@@ -131,7 +131,7 @@ fn mode_enum(mode: u8) -> Result<fan::FanModeEnum, Error> {
 }
 
 pub(crate) struct Fan<'a> {
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
     pub input: watch::Receiver<Samples>,
     pub requests: crate::Commands,
     pub freshness: Duration,
@@ -142,7 +142,7 @@ pub(crate) struct Fan<'a> {
 impl Fan<'_> {
     fn sequence(&self, ep: u16) -> Result<FanSequence, Error> {
         match self.kinds.get(&ep) {
-            Some(Kind::Fan(seq)) => Ok(*seq),
+            Some(Kind::Fan(seq)) => Ok(seq),
             _ => Err(ErrorCode::InvalidState.into()),
         }
     }
@@ -152,7 +152,7 @@ impl Fan<'_> {
         let mode = crate::validity::value(
             (ep, 0x202, 0),
             &input,
-            self.kinds,
+            &self.kinds.snapshot(),
             Instant::now(),
             self.freshness,
         )
@@ -315,15 +315,14 @@ impl fan::ClusterAsyncHandler for Fan<'_> {
             let now = Instant::now();
             let expiry = {
                 let input = rx.borrow_and_update();
+                let kinds = self.kinds.snapshot();
                 input
                     .iter()
                     .filter(|((ep, cl, attr), _)| {
-                        *cl == 0x202
-                            && *attr == 0
-                            && matches!(self.kinds.get(ep), Some(Kind::Fan(_)))
+                        *cl == 0x202 && *attr == 0 && matches!(kinds.get(ep), Some(Kind::Fan(_)))
                     })
                     .filter_map(|(&path, s)| {
-                        crate::validity::deadline(path, s, &input, self.kinds, now, self.freshness)
+                        crate::validity::deadline(path, s, &input, &kinds, now, self.freshness)
                     })
                     .min()
             };
@@ -331,7 +330,7 @@ impl fan::ClusterAsyncHandler for Fan<'_> {
                 // A readback can arrive while set() is awaiting dispatch. Reconcile only
                 // after that write has committed its intent, using the newest sample.
                 let _writing = self.writing.lock().await;
-                for (&ep, kind) in self.kinds {
+                for (ep, kind) in self.kinds.snapshot() {
                     if !matches!(kind, Kind::Fan(_)) {
                         continue;
                     }

@@ -18,25 +18,20 @@ Consumers today:
 - `crates/matter-bridge-host`: Linux hosting: durable file-backed fabric storage (`FabricStore`),
   backup verification, the endpoint composition record, the standard network stack with optional
   interface pinning, and `serve`/`serve_with_features`. Re-exports `matter-bridge`.
-- `vendor/rs-matter-node-core`: rs-matter's node core at the pinned revision with strict fabric
-  storage and a 128-endpoint group profile. Required. See `vendor/rs-matter-node-core/UPSTREAM.md`.
-- `vendor/rs-matter-im`: rs-matter's interaction model at the pinned revision with exact
-  changed-attribute tracking, concurrent subscription reporters (at most one report in flight per
-  subscriber) and a `latency` log target. Optional per bridge; it needs `max-im-buffers-64` on
-  `rs-matter-stack`. See `vendor/rs-matter-im/UPSTREAM.md`.
+
+rs-matter comes from the [Monofin/rs-matter](https://github.com/Monofin/rs-matter) fork, branch
+`monofin`: upstream main plus shared dynamic endpoints (`SharedDynamicNode`, live add and remove of
+bridged endpoints), strict fabric storage, a 128-endpoint group profile, exact changed-attribute
+tracking and concurrent subscription reporters (which need `max-im-buffers-64` on `rs-matter-stack`).
+Each change is its own branch in the fork, described in its `FORK.md`, and is meant for upstream.
 
 ## Using it
 
 ```toml
 [dependencies]
 matter-bridge = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "<commit>" }
-
-# Required in the consumer's workspace root as well: Cargo ignores [patch] in dependencies.
-[patch."https://github.com/project-chip/rs-matter"]
-rs-matter-node-core = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "<same commit>" }
-# Optional: exact change tracking and concurrent reporters (also enable
-# rs-matter-stack's max-im-buffers-64).
-rs-matter-im = { git = "https://github.com/Monofin/matter-bridge-rs", rev = "<same commit>" }
+# Any direct rs-matter dependencies use the same fork revision as this crate.
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "<fork commit>" }
 ```
 
 Each bridge chooses its own rs-matter sizing features. Bump the revision in a bridge only after that
@@ -53,9 +48,6 @@ Copy it unchanged into a bridge's test suite.
 
 ```sh
 cargo test --locked --workspace --all-targets
-cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml \
-  --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5 --lib
-cargo test --locked --manifest-path vendor/rs-matter-im/Cargo.toml
 ```
 
 ## Licence

@@ -12,7 +12,7 @@ use rs_matter::{
     tlv::TLVBuilderParent,
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 /// Physical capabilities supplied by the backend, in standard Matter units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +59,7 @@ pub(crate) const SENSITIVITY: Cluster<'static> =
 
 pub(crate) struct Radar<'a> {
     pub view: Rc<View>,
-    pub settings: &'a BTreeMap<u16, Settings>,
+    pub settings: &'a crate::live::Table<Settings>,
     pub requests: crate::Commands,
 }
 impl Radar<'_> {
@@ -72,10 +72,7 @@ impl Radar<'_> {
             .ok_or(ErrorCode::InvalidState.into())
     }
     fn settings(&self, ep: u16) -> Result<Settings, Error> {
-        self.settings
-            .get(&ep)
-            .copied()
-            .ok_or(ErrorCode::InvalidState.into())
+        self.settings.get(&ep).ok_or(ErrorCode::InvalidState.into())
     }
     fn limits(&self, ep: u16) -> Result<HoldLimits, Error> {
         self.settings(ep)?
@@ -186,10 +183,11 @@ impl occupancy::ClusterAsyncHandler for Radar<'_> {
         out: occupancy::HoldTimeLimitsStructBuilder<P>,
     ) -> Result<P, Error> {
         let limits = self.limits(ctx.attr().endpoint_id)?;
-        out.hold_time_min(limits.minimum)?
+        Ok(out
+            .hold_time_min(limits.minimum)?
             .hold_time_max(limits.maximum)?
             .hold_time_default(limits.default)?
-            .end()
+            .end()?)
     }
     async fn set_hold_time(&self, ctx: impl WriteContext, value: u16) -> Result<(), Error> {
         if !self

@@ -103,7 +103,7 @@ impl Accuracy {
         ty: MeasurementTypeEnum,
         b: MeasurementAccuracyStructBuilder<P>,
     ) -> Result<P, Error> {
-        b.measurement_type(ty)?
+        Ok(b.measurement_type(ty)?
             .measured(true)?
             .min_measured_value(self.minimum)?
             .max_measured_value(self.maximum)?
@@ -119,15 +119,15 @@ impl Accuracy {
             .fixed_typical(None)?
             .end()?
             .end()?
-            .end()
+            .end()?)
     }
 }
 pub(crate) struct Electrical<'a> {
     pub view: Rc<View>,
-    pub meters: &'a Calibrations,
-    pub kinds: &'a BTreeMap<u16, Kind>,
-    pub voltages: &'a BTreeMap<u16, Accuracy>,
-    pub power_modes: &'a BTreeMap<u16, PowerMode>,
+    pub meters: &'a crate::live::Table<BTreeMap<(u32, u32), Accuracy>>,
+    pub kinds: &'a crate::live::Table<Kind>,
+    pub voltages: &'a crate::live::Table<Accuracy>,
+    pub power_modes: &'a crate::live::Table<PowerMode>,
 }
 impl Electrical<'_> {
     fn power_calibrations(
@@ -135,16 +135,21 @@ impl Electrical<'_> {
         endpoint: u16,
     ) -> impl Iterator<Item = (MeasurementTypeEnum, Accuracy)> {
         let entries = self.meters.get(&endpoint);
-        let lookup = |attr| entries.and_then(|row| row.get(&(0x90, attr))).copied();
+        let lookup = |attr| {
+            entries
+                .as_ref()
+                .and_then(|row| row.get(&(0x90, attr)))
+                .copied()
+        };
         let watts = lookup(8).or_else(|| match self.kinds.get(&endpoint) {
-            Some(Kind::AcActivePower(a)) => Some(*a),
+            Some(Kind::AcActivePower(a)) => Some(a),
             _ => None,
         });
         [
             (MeasurementTypeEnum::ActivePower, watts),
             (
                 MeasurementTypeEnum::Voltage,
-                lookup(4).or_else(|| self.voltages.get(&endpoint).copied()),
+                lookup(4).or_else(|| self.voltages.get(&endpoint)),
             ),
             (MeasurementTypeEnum::ActiveCurrent, lookup(5)),
             (MeasurementTypeEnum::ReactivePower, lookup(9)),
@@ -162,16 +167,16 @@ impl Electrical<'_> {
         if let Some(c) = self.meters.get(&path.endpoint_id).and_then(|row| {
             row.iter()
                 .find(|((cluster, _), _)| *cluster == path.cluster_id)
-                .map(|(_, a)| a)
+                .map(|(_, a)| *a)
         }) {
-            return Ok(*c);
+            return Ok(c);
         }
         match self.kinds.get(&path.endpoint_id) {
             Some(
                 Kind::AcActivePower(c)
                 | Kind::CumulativeImportedEnergy(c)
                 | Kind::CumulativeExportedEnergy(c),
-            ) => Ok(*c),
+            ) => Ok(c),
             _ => Err(ErrorCode::InvalidState.into()),
         }
     }
@@ -205,7 +210,6 @@ impl power::ClusterHandler for Electrical<'_> {
             match self
                 .power_modes
                 .get(&ctx.attr().endpoint_id)
-                .copied()
                 .unwrap_or_default()
             {
                 PowerMode::Ac => power::PowerModeEnum::AC,
@@ -257,7 +261,7 @@ impl power::ClusterHandler for Electrical<'_> {
                 for (ty, calibration) in quantities {
                     a = calibration.write(ty, a.push()?)?;
                 }
-                a.end()
+                Ok(a.end()?)
             }
             ArrayAttributeRead::ReadOne(index, e) => {
                 let (ty, cal) = quantities
@@ -265,7 +269,7 @@ impl power::ClusterHandler for Electrical<'_> {
                     .ok_or(ErrorCode::ConstraintError)?;
                 cal.write(ty, e)
             }
-            ArrayAttributeRead::ReadNone(a) => a.end(),
+            ArrayAttributeRead::ReadNone(a) => Ok(a.end()?),
         }
     }
 }
@@ -329,7 +333,7 @@ impl Electrical<'_> {
             .get(&(path.0, path.2))
             .copied()
             .ok_or(ErrorCode::InvalidState)?;
-        b.non_null()?
+        Ok(b.non_null()?
             .energy(value)?
             .start_timestamp(None)?
             .end_timestamp(Some(stamp))?
@@ -337,7 +341,7 @@ impl Electrical<'_> {
             .end_systime(None)?
             .apparent_energy(None)?
             .reactive_energy(None)?
-            .end()
+            .end()?)
     }
 }
 
@@ -374,7 +378,7 @@ pub(crate) fn publish_snapshot(
             w.i64(&TLVTag::Context(0), value)?;
             w.u32(&TLVTag::Context(2), stamp)?;
             w.end_container()?;
-            Ok(w.end_container()?)
+            w.end_container()
         },
     )?;
     Ok(stamp)

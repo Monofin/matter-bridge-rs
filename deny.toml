@@ -13,4 +13,4 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/project-chip/rs-matter"]
+allow-git = ["https://github.com/Monofin/rs-matter"]

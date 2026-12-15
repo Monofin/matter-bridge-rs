@@ -351,7 +351,7 @@ pub enum HeatCommand {
     RaiseMode { mode: u8, amount: i8 },
 }
 pub(crate) struct Thermostat<'a> {
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
     pub input: watch::Receiver<Samples>,
     pub requests: crate::Commands,
     pub freshness: Duration,
@@ -361,7 +361,6 @@ impl Thermostat<'_> {
     fn capabilities(&self, ep: u16) -> Result<ThermostatCapabilities, Error> {
         self.kinds
             .get(&ep)
-            .copied()
             .and_then(ThermostatCapabilities::from_kind)
             .ok_or(ErrorCode::InvalidState.into())
     }
@@ -371,7 +370,7 @@ impl Thermostat<'_> {
         crate::validity::value(
             path,
             &self.input.borrow(),
-            self.kinds,
+            &self.kinds.snapshot(),
             Instant::now(),
             self.freshness,
         )
@@ -719,25 +718,25 @@ impl th::ClusterAsyncHandler for Thermostat<'_> {
         let mut previous = BTreeMap::new();
         loop {
             let now = Instant::now();
+            let kinds = self.kinds.snapshot();
             let expiry = {
                 let input = rx.borrow_and_update();
                 input
                     .iter()
                     .filter(|((ep, cl, _), _)| {
                         *cl == 0x201
-                            && self
-                                .kinds
+                            && kinds
                                 .get(ep)
                                 .copied()
                                 .and_then(ThermostatCapabilities::from_kind)
                                 .is_some()
                     })
                     .filter_map(|(&path, s)| {
-                        crate::validity::deadline(path, s, &input, self.kinds, now, self.freshness)
+                        crate::validity::deadline(path, s, &input, &kinds, now, self.freshness)
                     })
                     .min()
             };
-            for (&ep, &kind) in self.kinds {
+            for (&ep, &kind) in &kinds {
                 let Some(cap) = ThermostatCapabilities::from_kind(kind) else {
                     continue;
                 };

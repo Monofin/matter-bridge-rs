@@ -7,7 +7,7 @@ use rs_matter::{
     tlv::{Nullable, TLVBuilderParent, ToTLVArrayBuilder, ToTLVBuilder, Utf8StrBuilder},
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimaryCell {
@@ -88,13 +88,12 @@ impl Battery {
 
 pub(crate) struct PowerSource<'a> {
     pub view: Rc<View>,
-    pub batteries: &'a BTreeMap<u16, Battery>,
+    pub batteries: &'a crate::live::Table<Battery>,
 }
 impl PowerSource<'_> {
     fn battery(&self, ctx: impl ReadContext) -> Result<Battery, Error> {
         self.batteries
             .get(&ctx.attr().endpoint_id)
-            .copied()
             .ok_or(ErrorCode::InvalidState.into())
     }
     fn value(&self, ctx: impl ReadContext) -> Result<i64, Error> {

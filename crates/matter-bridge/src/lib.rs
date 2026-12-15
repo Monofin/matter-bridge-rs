@@ -44,7 +44,10 @@ mod detectors;
 pub use detectors::Technology;
 mod color;
 pub use color::{ColorCommand, ColorFeatures, ColorLimits};
+mod changes;
 mod labels;
+mod live;
+pub use changes::{Applied, Reply, Update, Updates};
 mod level;
 pub use level::{LevelAction, LevelCommand};
 mod identify;
@@ -62,7 +65,7 @@ pub use command_scope::{CommandPermit, Commands};
 mod scenes;
 #[cfg(feature = "groups-scenes")]
 mod scenes_core;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub use button::Gesture;
 pub use power::{CommandError, LightingCommand, Operation, PowerCommand, Receipt, Request};
 use rs_matter::{
@@ -81,11 +84,6 @@ use rs_matter::{
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-
-// The vendored node core (strict fabric storage, bridge group capacity) is
-// required. A consumer without the [patch] entry fails to compile here instead
-// of silently building the upstream package.
-const _: () = rs_matter_node_core::MATTER_BRIDGE_VENDORED;
 
 #[derive(Clone, Copy)]
 pub struct Sample {
@@ -443,7 +441,7 @@ impl Kind {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct EndpointFeatures {
     pub labels: BTreeMap<u16, String>,
     /// Zigbee Basic manufacturer and model names, exposed as bridged VendorName and ProductName.
@@ -488,6 +486,25 @@ pub struct Instance<'a> {
 
 const HEAP: usize = 512 * 1024;
 
+/// The most bridged endpoints one bridge serves.
+pub const MAX_BRIDGED_ENDPOINTS: usize = 500;
+
+/// The served endpoints: root, aggregator and the bridged endpoints, which can
+/// be added and removed while the bridge serves.
+pub(crate) type Node = rs_matter::dm::SharedDynamicNode<'static, { MAX_BRIDGED_ENDPOINTS + 2 }>;
+
+/// The endpoints of `node` that have cluster `cluster`.
+pub(crate) fn endpoints_with(node: &Node, cluster: u32) -> Vec<u16> {
+    use rs_matter::dm::Metadata;
+    node.access(|node| {
+        node.endpoints
+            .iter()
+            .filter(|ep| ep.clusters.iter().any(|c| c.id == cluster))
+            .map(|ep| ep.id)
+            .collect()
+    })
+}
+
 /// What the bridge runs on: its fabric store, network and root identity.
 pub struct Platform<'a, S, N> {
     /// Matter fabric, ACL and bridge settings storage.
@@ -503,6 +520,9 @@ pub struct Platform<'a, S, N> {
     /// Where the endpoint composition fingerprint is kept between starts, so
     /// a changed composition bumps ConfigurationVersion. `None` never bumps it.
     pub composition: Option<&'a dyn CompositionRecord>,
+    /// Changes to the bridged endpoints, applied while the bridge serves (see
+    /// [`Update`]). `None` serves the endpoints it starts with.
+    pub updates: Option<Updates>,
 }
 
 /// Durable record of the last served endpoint composition (see [`Platform`]).
@@ -551,23 +571,15 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
     // Startup runs out of line: inlined, its temporaries would stay reserved in
     // this future's poll frame, on the stack, for as long as the bridge serves.
     let endpoints = checked_endpoints(&settings, kinds, features)?;
-    let (climate_attributes, meter_attributes) = cluster_attributes(kinds, features);
-    let (device_types, clusters) = cluster_lists(
-        &endpoints,
-        kinds,
-        features,
-        &climate_attributes,
-        &meter_attributes,
-    )?;
-    let mut endpoints = endpoints;
-    for ep in &mut endpoints {
-        if let Some(types) = device_types.get(&ep.id) {
-            ep.device_types = types;
-        }
-        if let Some(list) = clusters.get(&ep.id) {
-            ep.clusters = list;
-        }
+    let mut node = Box::<Node>::new_uninit();
+    node.init_with(Node::init());
+    // SAFETY: init_with completed and initialized the entire boxed node.
+    let node = unsafe { node.assume_init() };
+    for ep in &endpoints {
+        node.add_initial(ep.clone())
+            .map_err(|_| anyhow::anyhow!("too many endpoints"))?;
     }
+    let live = live::Composition::new(kinds, features);
     let default_details = BasicInfoConfig {
         vendor_name: "zigbee-matter-rs",
         product_name: settings.bridge_name,
@@ -596,17 +608,12 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
             None => std::future::pending().await,
         }
     };
-    let labels = labels::Labels::load(&features.labels, kinds.keys().copied(), &mut store)?;
+    let labels = labels::Labels::load(&live.features.labels, kinds.keys().copied(), &mut store)?;
     let crypto = default_crypto(rand::rng(), DAC_PRIVKEY);
     boxed_future(|| stack.startup(&crypto, &mut store)).await?;
+    let shapes = shapes(&endpoints, kinds);
     if let Some(record) = platform.composition {
-        announce_composition(
-            stack.matter(),
-            stack.kv(&mut store),
-            record,
-            &endpoints,
-            kinds,
-        );
+        announce_composition(stack.matter(), stack.kv(&mut store), record, &shapes);
     }
     eprintln!(
         "Matter operational fabrics: {}",
@@ -618,15 +625,15 @@ async fn serve_matter<S: KvBlobStore, N: EthernetDriver>(
         let dm = model::handlers(
             stack.matter(),
             rand,
-            &endpoints,
-            kinds,
-            features,
+            &node,
+            &live,
             labels,
             rx,
             gestures,
             requests,
             settings.instance_id,
             settings.freshness,
+            changes::Applier::new(platform.composition, shapes, platform.updates),
         );
         stack.run_eth(network, &crypto, dm, stack.kv(store), ())
     });
@@ -716,10 +723,9 @@ fn announce_composition<K: rs_matter::persist::KvBlobStoreAccess>(
     matter: &rs_matter::Matter<'_>,
     kv: K,
     record: &dyn CompositionRecord,
-    endpoints: &[rs_matter::dm::Endpoint<'_>],
-    kinds: &BTreeMap<u16, Kind>,
+    shapes: &BTreeMap<u16, String>,
 ) {
-    let composition = composition_fingerprint(endpoints, kinds);
+    let composition = fingerprint(shapes);
     let previous = record.previous();
     if previous.as_deref().map(str::trim) == Some(composition.as_str()) {
         return;
@@ -749,41 +755,116 @@ impl rs_matter::dm::AttrChangeNotifier for NoSubscribers {
     fn notify_all_changed(&self) {}
 }
 
+/// What controllers cache about one endpoint. Two endpoints with the same
+/// shape need nothing re-read but their attribute values.
+pub(crate) fn shape(ep: &rs_matter::dm::Endpoint<'_>, kind: Option<&Kind>) -> String {
+    let mut text = format!("{}:", ep.id);
+    for t in ep.device_types {
+        text.push_str(&format!("d{}.{},", t.dtype, t.drev));
+    }
+    for c in ep.clusters {
+        text.push_str(&format!("c{}.{}.{},", c.id, c.revision, c.feature_map));
+    }
+    text.push_str(&format!("k{kind:?};"));
+    text
+}
+
+/// Whether endpoint `ep` keeps the device types and clusters controllers
+/// have cached when it goes from `before` to `after`: if not, it is a new
+/// device to them. This builds the endpoint's metadata twice, which stays
+/// allocated (see [`served_endpoints`]): use it to check a change, not on
+/// every report.
+pub fn same_shape(
+    ep: u16,
+    before: (Kind, &EndpointFeatures),
+    after: (Kind, &EndpointFeatures),
+) -> Result<bool> {
+    let shape_of = |(kind, features): (Kind, &EndpointFeatures)| -> Result<String> {
+        let endpoint = served_endpoints(&BTreeMap::from([(ep, kind)]), &features.only(ep))?
+            .into_iter()
+            .find(|e| e.id == ep)
+            .with_context(|| format!("endpoint {ep} has no metadata"))?;
+        Ok(shape(&endpoint, Some(&kind)))
+    };
+    Ok(shape_of(before)? == shape_of(after)?)
+}
+
+/// The shape of each served endpoint, by endpoint ID.
+fn shapes(
+    endpoints: &[rs_matter::dm::Endpoint<'_>],
+    kinds: &BTreeMap<u16, Kind>,
+) -> BTreeMap<u16, String> {
+    endpoints
+        .iter()
+        .map(|ep| (ep.id, shape(ep, kinds.get(&ep.id))))
+        .collect()
+}
+
 /// A stable digest (FNV-1a) of what controllers cache about each endpoint.
+pub(crate) fn fingerprint(shapes: &BTreeMap<u16, String>) -> String {
+    let hash = shapes
+        .values()
+        .flat_map(|shape| shape.bytes())
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    format!("{hash:016x}")
+}
+
+#[cfg(test)]
 fn composition_fingerprint(
     endpoints: &[rs_matter::dm::Endpoint<'_>],
     kinds: &BTreeMap<u16, Kind>,
 ) -> String {
-    let mut text = String::new();
-    for ep in endpoints {
-        text.push_str(&format!("{}:", ep.id));
-        for t in ep.device_types {
-            text.push_str(&format!("d{}.{},", t.dtype, t.drev));
-        }
-        for c in ep.clusters {
-            text.push_str(&format!("c{}.{}.{},", c.id, c.revision, c.feature_map));
-        }
-        text.push_str(&format!("k{:?};", kinds.get(&ep.id)));
-    }
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    format!("{hash:016x}")
+    fingerprint(&shapes(endpoints, kinds))
 }
 
 #[inline(never)]
-fn checked_endpoints<'a>(
+fn checked_endpoints(
     settings: &Instance<'_>,
     kinds: &BTreeMap<u16, Kind>,
     features: &EndpointFeatures,
-) -> Result<Vec<rs_matter::dm::Endpoint<'a>>> {
+) -> Result<Vec<rs_matter::dm::Endpoint<'static>>> {
     ensure!(
         matches!(settings.instance_id.len(), 24 | 32)
             && settings.instance_id.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid instance ID"
     );
     check_endpoints(kinds, features)?;
-    Ok(model::endpoints(kinds, features))
+    served_endpoints(kinds, features)
+}
+
+/// The metadata of root, aggregator and every endpoint in `kinds`.
+///
+/// The device type, cluster and attribute lists are leaked: endpoints are
+/// added while the bridge serves, and the data model borrows their metadata
+/// for as long as it runs. That is a few hundred bytes for each endpoint
+/// added or changed, and once more for each start of [`serve_on`].
+#[inline(never)]
+pub(crate) fn served_endpoints(
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+) -> Result<Vec<rs_matter::dm::Endpoint<'static>>> {
+    let mut endpoints = model::endpoints(kinds, features);
+    let (climate_attributes, meter_attributes) = cluster_attributes(kinds, features);
+    let climate_attributes = Box::leak(Box::new(climate_attributes));
+    let meter_attributes = Box::leak(Box::new(meter_attributes));
+    let (mut device_types, mut clusters) = cluster_lists(
+        &endpoints,
+        kinds,
+        features,
+        climate_attributes,
+        meter_attributes,
+    )?;
+    for ep in &mut endpoints {
+        if let Some(types) = device_types.remove(&ep.id) {
+            ep.device_types = Box::leak(types.into_boxed_slice());
+        }
+        if let Some(list) = clusters.remove(&ep.id) {
+            ep.clusters = Box::leak(list.into_boxed_slice());
+        }
+    }
+    Ok(endpoints)
 }
 
 /// Check the configured endpoints and their physical evidence before serving.
@@ -793,6 +874,10 @@ pub fn check_endpoints(kinds: &BTreeMap<u16, Kind>, features: &EndpointFeatures)
     ensure!(
         !kinds.is_empty() && kinds.keys().all(|ep| (2..=0xfffe).contains(ep)),
         "invalid bridged endpoints"
+    );
+    ensure!(
+        kinds.len() <= MAX_BRIDGED_ENDPOINTS,
+        "more than {MAX_BRIDGED_ENDPOINTS} bridged endpoints"
     );
     ensure!(
         kinds.values().all(|kind| kind.available())
@@ -1291,6 +1376,16 @@ pub(crate) fn boxed_future<'a, F: Future + 'a>(
 #[cfg(test)]
 mod endpoint_check_tests {
     use super::*;
+
+    #[test]
+    fn a_new_name_keeps_the_shape_and_a_new_kind_does_not() {
+        let mut named = EndpointFeatures::default();
+        named.labels.insert(5, "Hall".into());
+        let none = EndpointFeatures::default();
+        assert!(same_shape(5, (Kind::OnOffLight, &none), (Kind::OnOffLight, &named)).unwrap());
+        assert!(!same_shape(5, (Kind::DimmableLight, &none), (Kind::OnOffLight, &none)).unwrap());
+        assert!(!same_shape(5, (Kind::Temperature, &none), (Kind::Pressure, &none)).unwrap());
+    }
 
     #[test]
     fn composition_fingerprint_follows_kinds_and_endpoints() {

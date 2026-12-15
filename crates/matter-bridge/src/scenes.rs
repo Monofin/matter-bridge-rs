@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, rc::Rc};
 pub(crate) struct LightingScenes<'a> {
     pub view: Rc<View>,
     pub requests: crate::Commands,
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
 }
 
 impl LightingScenes<'_> {
@@ -106,7 +106,7 @@ impl LightingScenes<'_> {
             (0x300, 7) => {
                 let mireds = avp.value_unsigned_16()?.ok_or(ErrorCode::ConstraintError)?;
                 let limits = match self.kinds.get(&ep) {
-                    Some(Kind::ColorTemperatureLight(limits)) => *limits,
+                    Some(Kind::ColorTemperatureLight(limits)) => limits,
                     Some(Kind::ExtendedColorLight(features)) => {
                         features.temperature.ok_or(ErrorCode::ConstraintError)?
                     }
@@ -133,7 +133,7 @@ impl LightingScenes<'_> {
         transition_ms: u32,
         data: &[u8],
     ) -> Result<(ColorCommand, BTreeMap<u32, i64>), Error> {
-        let kind = *self.kinds.get(&ep).ok_or(ErrorCode::InvalidState)?;
+        let kind = self.kinds.get(&ep).ok_or(ErrorCode::InvalidState)?;
         let mut fields = BTreeMap::new();
         for avp in avps.iter() {
             let avp = avp?;
@@ -203,7 +203,11 @@ impl SceneClusters for LightingScenes<'_> {
     fn capture_data(&self, ep: EndptId) -> Result<SceneData, Error> {
         let mut data = SceneData::new();
         if self.supports(ep, 0x300)
-            && self.kinds[&ep].color().is_some_and(|f| f.hue_saturation)
+            && self
+                .kinds
+                .get(&ep)
+                .and_then(Kind::color)
+                .is_some_and(|f| f.hue_saturation)
             && self.sample(ep, 0x300, 0x4001)? == 0
         {
             let hue = u8::try_from(self.sample(ep, 0x300, 0)?)
@@ -241,7 +245,10 @@ impl SceneClusters for LightingScenes<'_> {
         // for unsupported features are present with their specified defaults;
         // an implemented but unknown physical value is never replaced by one.
         if self.supports(ep, 0x300) {
-            let fields = capture_color(self.kinds[&ep], |attr| self.sample(ep, 0x300, attr))?;
+            let fields = capture_color(
+                self.kinds.get(&ep).ok_or(ErrorCode::InvalidState)?,
+                |attr| self.sample(ep, 0x300, attr),
+            )?;
             let efs = ExtensionFieldSetStructBuilder::new(parent, &TLVTag::Anonymous)?
                 .cluster_id(0x300)?;
             let mut avps = efs.attribute_value_list()?;

@@ -13,7 +13,7 @@ use rs_matter::{
     tlv::{Nullable, TLVBuilderParent, Utf8StrBuilder},
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
@@ -40,21 +40,22 @@ impl Definition {
         out: modes::ModeOptionStructBuilder<P>,
     ) -> Result<P, Error> {
         let label = self.labels.get(index).ok_or(ErrorCode::ConstraintError)?;
-        out.label(label.as_str())?
+        Ok(out
+            .label(label.as_str())?
             .mode(index as u8)?
             .semantic_tags()?
             .end()?
-            .end()
+            .end()?)
     }
 }
 
 pub(crate) struct Modes<'a> {
     pub view: Rc<View>,
-    pub definitions: &'a BTreeMap<u16, Definition>,
+    pub definitions: &'a crate::live::Table<Definition>,
     pub requests: crate::Commands,
 }
 impl Modes<'_> {
-    fn definition(&self, endpoint: u16) -> Result<&Definition, Error> {
+    fn definition(&self, endpoint: u16) -> Result<Definition, Error> {
         self.definitions
             .get(&endpoint)
             .ok_or(ErrorCode::InvalidState.into())
@@ -97,10 +98,10 @@ impl modes::ClusterAsyncHandler for Modes<'_> {
                 for i in 0..definition.labels.len() {
                     a = definition.write(i, a.push()?)?;
                 }
-                a.end()
+                Ok(a.end()?)
             }
             ArrayAttributeRead::ReadOne(i, a) => definition.write(i as usize, a),
-            ArrayAttributeRead::ReadNone(a) => a.end(),
+            ArrayAttributeRead::ReadNone(a) => Ok(a.end()?),
         }
     }
     async fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {

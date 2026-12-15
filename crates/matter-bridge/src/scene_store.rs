@@ -41,7 +41,7 @@ fn durable_owners(
     for index in indices {
         let owner = persistence.load(
             rs_matter::persist::FABRIC_KEYS_START + u16::from(index.get()),
-            |data| {
+            |data| -> Result<_, Error> {
                 let fabric = rs_matter_node_core::fabric::Fabric::from_tlv(&TLVElement::new(data))?;
                 if fabric.fab_idx() != index {
                     return Err(ErrorCode::InvalidData.into());
@@ -178,52 +178,15 @@ impl<const N: usize, const M: usize> SceneStore<N, M> {
             ownership = ownership.reconciled(current)?;
             ownership.store(&kv)?;
         }
-        let mut legacy_found = persistence.load(SCENES_KEY, |_| Ok(()))?.is_some();
+        let mut legacy_found = persistence
+            .load(SCENES_KEY, |_| Ok::<_, Error>(()))?
+            .is_some();
         let endpoints = self.configured.clone();
         let mut tables = BTreeMap::new();
         let mut keys = BTreeMap::new();
         for endpoint in endpoints {
-            let mut found = None;
-            for key in candidate_keys(endpoint) {
-                let occupied = persistence.load_tlv::<Partition<N, M>>(key)?;
-                match occupied {
-                    Some(mut partition)
-                        if partition.owners.is_some()
-                            && partition.incarnation.is_some()
-                            && partition.endpoint == endpoint =>
-                    {
-                        partition.retain_authority(&ownership);
-                        found = Some((key, partition.inner));
-                        break;
-                    }
-                    Some(partition) => {
-                        // Never attach an unowned legacy table to whoever now
-                        // occupies that local fabric index. Keep its blob intact.
-                        legacy_found |=
-                            partition.owners.is_none() || partition.incarnation.is_none();
-                    }
-                    None => {
-                        let inner = ScenesStateInner::new();
-                        // Commit this complete partition before publishing it. If
-                        // startup is interrupted, it wins over the legacy copy.
-                        persistence.store_tlv(
-                            key,
-                            PartitionRef {
-                                endpoint,
-                                inner: &inner,
-                                ownership: &ownership,
-                            },
-                        )?;
-                        found = Some((key, inner));
-                        break;
-                    }
-                }
-            }
-            let (key, mut inner) = found.ok_or(ErrorCode::ResourceExhausted)?;
-            for current in &mut inner.current_per_fabric {
-                current.valid = false;
-            }
-            inner.bump_info_dataver();
+            let (key, inner) =
+                Self::open(&mut persistence, &ownership, endpoint, &mut legacy_found)?;
             tables.insert(endpoint, inner);
             keys.insert(endpoint, key);
         }
@@ -235,6 +198,88 @@ impl<const N: usize, const M: usize> SceneStore<N, M> {
         self.ownership = ownership;
         self.tables = tables;
         self.keys = keys;
+        Ok(())
+    }
+
+    /// Find the partition of `endpoint`, or commit an empty one.
+    fn open<K: KvBlobStoreAccess>(
+        persistence: &mut Persist<K>,
+        ownership: &Ownership,
+        endpoint: u16,
+        legacy_found: &mut bool,
+    ) -> Result<(u16, ScenesStateInner<N, M>), Error> {
+        let mut found = None;
+        for key in candidate_keys(endpoint) {
+            let occupied = persistence.load_tlv::<Partition<N, M>>(key)?;
+            match occupied {
+                Some(mut partition)
+                    if partition.owners.is_some()
+                        && partition.incarnation.is_some()
+                        && partition.endpoint == endpoint =>
+                {
+                    partition.retain_authority(ownership);
+                    found = Some((key, partition.inner));
+                    break;
+                }
+                Some(partition) => {
+                    // Never attach an unowned legacy table to whoever now
+                    // occupies that local fabric index. Keep its blob intact.
+                    *legacy_found |= partition.owners.is_none() || partition.incarnation.is_none();
+                }
+                None => {
+                    let inner = ScenesStateInner::new();
+                    // Commit this complete partition before publishing it. If
+                    // startup is interrupted, it wins over the legacy copy.
+                    persistence.store_tlv(
+                        key,
+                        PartitionRef {
+                            endpoint,
+                            inner: &inner,
+                            ownership,
+                        },
+                    )?;
+                    found = Some((key, inner));
+                    break;
+                }
+            }
+        }
+        let (key, mut inner) = found.ok_or(ErrorCode::ResourceExhausted)?;
+        for current in &mut inner.current_per_fabric {
+            current.valid = false;
+        }
+        inner.bump_info_dataver();
+        Ok((key, inner))
+    }
+
+    /// Serve the scenes of `endpoint`, which the bridge started serving
+    /// after [`load`](Self::load). Its stored partition, if any, is used.
+    pub fn configure(&mut self, kv: impl KvBlobStoreAccess, endpoint: u16) -> Result<(), Error> {
+        if self.tables.contains_key(&endpoint) {
+            return Ok(());
+        }
+        let mut persistence = Persist::strict(&kv);
+        let mut legacy_found = false;
+        let (key, inner) = Self::open(
+            &mut persistence,
+            &self.ownership,
+            endpoint,
+            &mut legacy_found,
+        )?;
+        self.configured.insert(endpoint);
+        self.tables.insert(endpoint, inner);
+        self.keys.insert(endpoint, key);
+        Ok(())
+    }
+
+    /// Stop serving the scenes of a retired endpoint and remove its partition
+    /// durably, so its scenes cannot come back.
+    pub fn retire(&mut self, kv: impl KvBlobStoreAccess, endpoint: u16) -> Result<(), Error> {
+        if let Some(&key) = self.keys.get(&endpoint) {
+            Persist::strict(&kv).remove(key)?;
+        }
+        self.configured.remove(&endpoint);
+        self.tables.remove(&endpoint);
+        self.keys.remove(&endpoint);
         Ok(())
     }
 
@@ -301,14 +346,14 @@ impl<const N: usize, const M: usize> SceneStore<N, M> {
         {
             return Err(ErrorCode::InvalidState.into());
         }
-        Persist::strict(kv).store_tlv(
+        Ok(Persist::strict(kv).store_tlv(
             key,
             PartitionRef {
                 endpoint,
                 inner,
                 ownership: &self.ownership,
             },
-        )
+        )?)
     }
 
     /// Commit revocation before pruning any partition. A retired endpoint's old
@@ -515,7 +560,10 @@ mod tests {
             default_crypto,
         },
         dm::devices::test::DAC_PRIVKEY,
-        persist::{FABRIC_KEYS_START, KV_BUF_SIZE, KvBlobStore, MemKvBlobStore, SharedKvBlobStore},
+        persist::{
+            FABRIC_KEYS_START, KV_BUF_SIZE, KvBlobStore, MemKvBlobStore, PersistError,
+            PersistErrorCode, SharedKvBlobStore,
+        },
         utils::{cell::RefCell, storage::Vec, sync::blocking::Mutex},
     };
     use rs_matter_node_core::fabric::{FabricPersist, Fabrics};
@@ -655,20 +703,24 @@ mod tests {
         after: Rc<Cell<bool>>,
     }
     impl KvBlobStore for FailKey {
-        fn load<'a>(&mut self, key: u16, buffer: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+        fn load<'a>(
+            &mut self,
+            key: u16,
+            buffer: &'a mut [u8],
+        ) -> Result<Option<&'a [u8]>, PersistError> {
             self.memory.load(key, buffer)
         }
-        fn store(&mut self, key: u16, data: &[u8], buffer: &mut [u8]) -> Result<(), Error> {
+        fn store(&mut self, key: u16, data: &[u8], buffer: &mut [u8]) -> Result<(), PersistError> {
             if self.fail.get() == Some(key) && !self.after.get() {
-                return Err(ErrorCode::Failure.into());
+                return Err(PersistErrorCode::Io.into());
             }
             self.memory.store(key, data, buffer)?;
             if self.fail.get() == Some(key) {
-                return Err(ErrorCode::Failure.into());
+                return Err(PersistErrorCode::Io.into());
             }
             Ok(())
         }
-        fn remove(&mut self, key: u16, buffer: &mut [u8]) -> Result<(), Error> {
+        fn remove(&mut self, key: u16, buffer: &mut [u8]) -> Result<(), PersistError> {
             self.memory.remove(key, buffer)
         }
     }
@@ -832,13 +884,13 @@ mod tests {
         assert!(partial.load(&access).is_err());
         assert!(
             Persist::strict(&access)
-                .load(SCENES_KEY, |_| Ok(()))
+                .load(SCENES_KEY, |_| Ok::<_, Error>(()))
                 .unwrap()
                 .is_some()
         );
         assert!(
             Persist::strict(&access)
-                .load(candidate_keys(20).next().unwrap(), |_| Ok(()))
+                .load(candidate_keys(20).next().unwrap(), |_| Ok::<_, Error>(()))
                 .unwrap()
                 .is_some()
         );
@@ -849,7 +901,7 @@ mod tests {
         assert!(restored.tables[&170].table.is_empty());
         assert!(
             Persist::strict(&access)
-                .load(SCENES_KEY, |_| Ok(()))
+                .load(SCENES_KEY, |_| Ok::<_, Error>(()))
                 .unwrap()
                 .is_some()
         );
@@ -1019,7 +1071,7 @@ mod tests {
         Persist::strict(&access)
             .store(OWNERS_KEY, |bytes| {
                 bytes[0] = 0xff;
-                Ok(Some(1))
+                Ok::<_, Error>(Some(1))
             })
             .unwrap();
         assert!(
@@ -1034,7 +1086,7 @@ mod tests {
         Persist::strict(&access)
             .store(FABRIC_KEYS_START + 1, |bytes| {
                 bytes[0] = 0xff;
-                Ok(Some(1))
+                Ok::<_, Error>(Some(1))
             })
             .unwrap();
         assert!(
@@ -1075,7 +1127,7 @@ mod tests {
             .store_tlv(key, Unowned(&legacy))
             .unwrap();
         let original = Persist::strict(&access)
-            .load(key, |bytes| Ok(bytes.to_vec()))
+            .load(key, |bytes| Ok::<_, Error>(bytes.to_vec()))
             .unwrap();
         let mut store = SceneStore::<8, { MAX_EXT_FIELDS_LEN }>::new([20]);
         store.load(&access).unwrap();
@@ -1084,7 +1136,7 @@ mod tests {
         save_scene(&mut store, &access, 20);
         assert_eq!(
             Persist::strict(&access)
-                .load(key, |bytes| Ok(bytes.to_vec()))
+                .load(key, |bytes| Ok::<_, Error>(bytes.to_vec()))
                 .unwrap(),
             original
         );

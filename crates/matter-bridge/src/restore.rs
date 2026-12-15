@@ -1,10 +1,7 @@
 //! Check the credentials and bridge settings of a quiescent backup without
 //! serving. The platform opens the store read-only; this reads it through an
 //! overlay so startup reconciliation never writes to the backup.
-use rs_matter::{
-    error::{Error, ErrorCode},
-    persist::KvBlobStore,
-};
+use rs_matter::persist::{KvBlobStore, PersistError, PersistErrorCode};
 
 /// Startup may reconcile an owner's generations or create an empty scene partition.
 /// Keep those tentative writes in memory when qualifying a read-only backup.
@@ -14,10 +11,12 @@ struct BackupView<S> {
 }
 
 impl<S: KvBlobStore> KvBlobStore for BackupView<S> {
-    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, PersistError> {
         match self.writes.get(&key) {
             Some(Some(bytes)) => {
-                let dest = buf.get_mut(..bytes.len()).ok_or(ErrorCode::NoSpace)?;
+                let dest = buf
+                    .get_mut(..bytes.len())
+                    .ok_or(PersistErrorCode::BufferTooSmall)?;
                 dest.copy_from_slice(bytes);
                 Ok(Some(dest))
             }
@@ -26,12 +25,12 @@ impl<S: KvBlobStore> KvBlobStore for BackupView<S> {
         }
     }
 
-    fn store(&mut self, key: u16, data: &[u8], _: &mut [u8]) -> Result<(), Error> {
+    fn store(&mut self, key: u16, data: &[u8], _: &mut [u8]) -> Result<(), PersistError> {
         self.writes.insert(key, Some(data.to_vec()));
         Ok(())
     }
 
-    fn remove(&mut self, key: u16, _: &mut [u8]) -> Result<(), Error> {
+    fn remove(&mut self, key: u16, _: &mut [u8]) -> Result<(), PersistError> {
         self.writes.insert(key, None);
         Ok(())
     }
@@ -53,7 +52,7 @@ pub fn verify_kv_state(
     fabrics.load_persist(&mut reader, &mut buf)?;
     let count = fabrics.iter().count();
     anyhow::ensure!(count != 0, "backup has no commissioned fabric");
-    let labels = std::collections::BTreeMap::new();
+    let labels = crate::live::Table::new(std::collections::BTreeMap::new());
     crate::labels::Labels::load(&labels, kinds.keys().copied(), &mut reader)?;
     let scratch = Mutex::new(RefCell::new([0; KV_BUF_SIZE]));
     let access = SharedKvBlobStore::new(

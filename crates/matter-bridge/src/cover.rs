@@ -78,8 +78,8 @@ pub enum CoverCommand {
 }
 
 pub(crate) struct WindowCover<'a, const TILT: bool, const BOTH: bool = false> {
-    pub mode_masks: &'a std::collections::BTreeMap<u16, u8>,
-    pub kinds: &'a std::collections::BTreeMap<u16, crate::Kind>,
+    pub mode_masks: &'a crate::live::Table<u8>,
+    pub kinds: &'a crate::live::Table<crate::Kind>,
     pub view: Rc<View>,
     pub requests: crate::Commands,
 }
@@ -154,14 +154,7 @@ impl<const TILT: bool, const BOTH: bool> wc::ClusterAsyncHandler for WindowCover
         Ok(wc::Mode::from_bits_retain(self.bits(ctx)?))
     }
     async fn set_mode(&self, ctx: impl WriteContext, value: wc::Mode) -> Result<(), Error> {
-        if value.bits()
-            & !self
-                .mode_masks
-                .get(&ctx.attr().endpoint_id)
-                .copied()
-                .unwrap_or(0x0f)
-            != 0
-        {
+        if value.bits() & !self.mode_masks.get(&ctx.attr().endpoint_id).unwrap_or(0x0f) != 0 {
             return Err(ErrorCode::ConstraintError.into());
         }
         self.send(ctx.attr().endpoint_id, CoverCommand::Mode(value.bits()))
