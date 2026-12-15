@@ -93,7 +93,8 @@ impl<'a> Labels<'a> {
         self.store(ep, Some(value), store, scratch)
     }
 
-    /// Drop a controller-assigned name durably, for a retired endpoint.
+    /// Drop a controller-assigned name durably: the endpoint was retired or
+    /// the operator named it again.
     pub fn forget(
         &mut self,
         ep: u16,

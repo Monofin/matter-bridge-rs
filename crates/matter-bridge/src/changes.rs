@@ -193,6 +193,16 @@ impl<R: Rng + Copy> Changer<'_, R> {
             |ep: u16, cluster: u32| crate::endpoints_with(self.node, cluster).contains(&ep);
         // Storage first: a failure here leaves every endpoint as it was.
         for (&ep, step) in &steps {
+            // The operator named the endpoint again: that name replaces one a
+            // controller gave it.
+            if matches!(step, Step::Update | Step::Reshape(_))
+                && self.live.features.labels.get(&ep).as_ref() != update.features.labels.get(&ep)
+            {
+                ctx.kv()
+                    .access(|store, scratch| self.labels.borrow_mut().forget(ep, store, scratch))?;
+            }
+        }
+        for (&ep, step) in &steps {
             match step {
                 Step::Add(endpoint) | Step::Reshape(endpoint) => {
                     ctx.kv()
