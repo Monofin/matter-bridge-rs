@@ -30,17 +30,22 @@ fn endpoints_change_while_the_bridge_serves() {
             freshness: Duration::from_secs(30),
             bridge_name: "Live update test bridge",
         };
-        let apply = |kinds: BTreeMap<u16, Kind>, features: EndpointFeatures| {
+        let apply_with = |kinds: BTreeMap<u16, Kind>,
+                          features: EndpointFeatures,
+                          same_id_reshape| {
             let updates = updates.clone();
             async move {
                 let (reply, answer) = tokio::sync::oneshot::channel::<anyhow::Result<Applied>>();
-                updates
-                    .send((Update { kinds, features }, reply))
-                    .await
-                    .expect("bridge stopped");
+                let update = Update {
+                    kinds,
+                    features,
+                    same_id_reshape,
+                };
+                updates.send((update, reply)).await.expect("bridge stopped");
                 answer.await.expect("no answer")
             }
         };
+        let apply = |kinds, features| apply_with(kinds, features, false);
         let steps = async {
             let added = BTreeMap::from([
                 (2, Kind::Contact),
@@ -77,7 +82,11 @@ fn endpoints_change_while_the_bridge_serves() {
 
             let mut reshaped = added.clone();
             reshaped.insert(3, Kind::Pressure);
-            let applied = apply(reshaped.clone(), named.clone()).await.unwrap();
+            // Refused unless asked for: not every controller follows it.
+            assert!(apply(reshaped.clone(), named.clone()).await.is_err());
+            let applied = apply_with(reshaped.clone(), named.clone(), true)
+                .await
+                .unwrap();
             assert_eq!(applied.reshaped, vec![3]);
             assert!(applied.configuration_version.is_some());
             assert!(applied.added.is_empty() && applied.retired.is_empty());

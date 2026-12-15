@@ -37,6 +37,13 @@ use std::rc::Rc;
 pub struct Update {
     pub kinds: BTreeMap<u16, Kind>,
     pub features: EndpointFeatures,
+    /// Let an endpoint take another device type or cluster set under its ID.
+    /// The bridge then bumps its ConfigurationVersion, as the specification
+    /// asks, but a controller that only follows PartsList keeps the old
+    /// shape: the Home Assistant Matter Server (8.1) does. Without this, such
+    /// an update is refused, so the caller can retire the endpoint and add a
+    /// new one, which every controller follows.
+    pub same_id_reshape: bool,
 }
 
 /// What an [`Update`] changed, by endpoint ID.
@@ -171,7 +178,11 @@ impl<R: Rng + Copy> Changer<'_, R> {
                 Some(_) if shapes.get(&ep) == Some(&crate::shape(&endpoint, Some(&kind))) => {
                     Step::Update
                 }
-                Some(_) => Step::Reshape(endpoint),
+                Some(_) if update.same_id_reshape => Step::Reshape(endpoint),
+                Some(_) => anyhow::bail!(
+                    "endpoint {ep} would become another device type or change its clusters; \
+                     controllers do not all follow that under the same ID, so retire it and add a new endpoint"
+                ),
             };
             steps.insert(ep, step);
         }
