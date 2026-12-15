@@ -13,10 +13,15 @@
 //!
 //! Any of these bumps ConfigurationVersion, as a restart on the new set would,
 //! so a controller that watches it rather than PartsList reads the node again.
+//! A new endpoint is listed in the PartsLists, and ConfigurationVersion
+//! bumped, only once every subscriber has been sent its attributes: Apple
+//! Home builds a bridged accessory's details (maker, model, serial) when it
+//! sees the endpoint listed, and does not update them later.
 //! - An endpoint whose shape is the same but whose values changed (its name,
 //!   for example) has every attribute reported again.
 //!
-//! Every other endpoint is untouched. Nothing here waits on a timer.
+//! Every other endpoint is untouched. Nothing here waits on a timer: the wait
+//! for subscribers ends with their reports.
 use crate::live::Composition;
 use crate::local_identify::LocalIdentify;
 use crate::model::View;
@@ -25,8 +30,8 @@ use anyhow::{Context as _, Result, anyhow};
 use rand::Rng;
 use rs_matter::Matter;
 use rs_matter::dm::{
-    AsyncHandler, Dataver, DmError, DmErrorCode, HandlerContext, ImStatusErrorCode, InvokeContext,
-    InvokeReply, LifecycleOp, MatchContext, ReadContext, ReadReply, WriteContext,
+    AsyncHandler, Dataver, DmError, DmErrorCode, HandlerContext, ImStats as _, ImStatusErrorCode,
+    InvokeContext, InvokeReply, LifecycleOp, MatchContext, ReadContext, ReadReply, WriteContext,
 };
 use rs_matter::error::Error;
 use rs_matter::persist::KvBlobStoreAccess;
@@ -139,6 +144,36 @@ pub(crate) struct Changer<'a, R> {
     updates: RefCell<Option<Updates>>,
 }
 
+const DESCRIPTOR: u32 = 0x001d;
+const PARTS_LIST: u32 = 0x0003;
+
+/// Passes every change notification on except the Descriptor PartsList
+/// ones, which it keeps for later.
+struct HoldPartsLists<'c, C> {
+    inner: &'c C,
+    held: RefCell<BTreeSet<u16>>,
+}
+impl<C: rs_matter::dm::AttrChangeNotifier> rs_matter::dm::AttrChangeNotifier
+    for HoldPartsLists<'_, C>
+{
+    fn notify_attr_changed(&self, endpoint: u16, cluster: u32, attr: u32) {
+        if cluster == DESCRIPTOR && attr == PARTS_LIST {
+            self.held.borrow_mut().insert(endpoint);
+        } else {
+            self.inner.notify_attr_changed(endpoint, cluster, attr);
+        }
+    }
+    fn notify_cluster_changed(&self, endpoint: u16, cluster: u32) {
+        self.inner.notify_cluster_changed(endpoint, cluster);
+    }
+    fn notify_endpoint_changed(&self, endpoint: u16) {
+        self.inner.notify_endpoint_changed(endpoint);
+    }
+    fn notify_all_changed(&self) {
+        self.inner.notify_all_changed();
+    }
+}
+
 /// How one endpoint changes.
 enum Step {
     Add(rs_matter::dm::Endpoint<'static>),
@@ -192,11 +227,15 @@ impl<R: Rng + Copy> Changer<'_, R> {
         Ok(steps)
     }
 
-    fn apply(&self, ctx: &impl HandlerContext, update: Update) -> Result<Applied> {
+    fn apply(&self, ctx: &impl HandlerContext, update: Update) -> Result<(Applied, BTreeSet<u16>)> {
         let steps = self.plan(&update)?;
         let mut applied = Applied::default();
+        let hold = HoldPartsLists {
+            inner: ctx,
+            held: RefCell::new(BTreeSet::new()),
+        };
         if steps.is_empty() {
-            return Ok(applied);
+            return Ok((applied, BTreeSet::new()));
         }
         #[cfg_attr(not(feature = "groups-scenes"), allow(unused_variables))]
         let has = |endpoint: &rs_matter::dm::Endpoint<'_>, cluster: u32| {
@@ -263,7 +302,9 @@ impl<R: Rng + Copy> Changer<'_, R> {
             let features = update.features.only(ep);
             match step {
                 Step::Retire => {
-                    self.node.remove(ep, ctx);
+                    // Held with the additions' PartsLists, which already
+                    // list any endpoint added in this update.
+                    self.node.remove(ep, &hold);
                     self.live.set(ep, None);
                     self.local_identify.set(ep, None);
                     self.view.forget(ep);
@@ -298,7 +339,13 @@ impl<R: Rng + Copy> Changer<'_, R> {
                     );
                     shapes.insert(ep, crate::shape(&endpoint, kind.as_ref()));
                     // Capacity was checked with the plan.
-                    if self.node.add(endpoint, ctx).is_err() {
+                    if (if reshape {
+                        self.node.add(endpoint, ctx)
+                    } else {
+                        self.node.add(endpoint, &hold)
+                    })
+                    .is_err()
+                    {
                         return Err(anyhow!("endpoint {ep} could not be added"));
                     }
                     if reshape {
@@ -309,7 +356,11 @@ impl<R: Rng + Copy> Changer<'_, R> {
                 }
             }
         }
-        if !(applied.added.is_empty() && applied.retired.is_empty() && applied.reshaped.is_empty())
+        let held = hold.held.into_inner();
+        if held.is_empty()
+            && !(applied.added.is_empty()
+                && applied.retired.is_empty()
+                && applied.reshaped.is_empty())
         {
             applied.configuration_version =
                 Some(self.matter.bump_configuration_version(ctx.kv(), ctx)?);
@@ -321,7 +372,7 @@ impl<R: Rng + Copy> Changer<'_, R> {
             }
         }
         self.live.changed();
-        Ok(applied)
+        Ok((applied, held))
     }
 }
 
@@ -343,7 +394,21 @@ impl<R: Rng + Copy> AsyncHandler for Changer<'_, R> {
         let updates = self.updates.borrow_mut().take();
         if let Some(mut updates) = updates {
             while let Some((update, reply)) = updates.recv().await {
-                let result = self.apply(&ctx, update);
+                let mut result = self.apply(&ctx, update);
+                if let Ok((applied, held)) = &mut result
+                    && !held.is_empty()
+                {
+                    // Every subscriber gets the new endpoints before they are
+                    // listed: Apple Home builds an accessory's details when it
+                    // sees the endpoint in a PartsList, and keeps them.
+                    ctx.im_stats().wait_changes_reported().await;
+                    for &ep in held.iter() {
+                        ctx.notify_attr_changed(ep, DESCRIPTOR, PARTS_LIST);
+                    }
+                    applied.configuration_version =
+                        Some(self.matter.bump_configuration_version(ctx.kv(), &ctx)?);
+                }
+                let result = result.map(|(applied, _)| applied);
                 if let Err(e) = &result {
                     eprintln!("Endpoint update refused: {e:#}");
                 }
