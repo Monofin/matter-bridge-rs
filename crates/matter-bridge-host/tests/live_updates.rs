@@ -55,10 +55,13 @@ fn endpoints_change_while_the_bridge_serves() {
             let applied = apply(added.clone(), EndpointFeatures::default())
                 .await
                 .unwrap();
+            // An added endpoint bumps ConfigurationVersion, as a restart would.
+            let after_add = applied.configuration_version.expect("no bump on add");
             assert_eq!(
                 applied,
                 Applied {
                     added: vec![4],
+                    configuration_version: Some(after_add),
                     ..Applied::default()
                 }
             );
@@ -88,7 +91,8 @@ fn endpoints_change_while_the_bridge_serves() {
                 .await
                 .unwrap();
             assert_eq!(applied.reshaped, vec![3]);
-            assert!(applied.configuration_version.is_some());
+            let after_reshape = applied.configuration_version.expect("no bump on reshape");
+            assert!(after_reshape > after_add);
             assert!(applied.added.is_empty() && applied.retired.is_empty());
 
             // Refused whole: endpoint 1 is the aggregator.
@@ -99,10 +103,13 @@ fn endpoints_change_while_the_bridge_serves() {
 
             reshaped.remove(&4);
             let applied = apply(reshaped, named).await.unwrap();
+            let after_retire = applied.configuration_version.expect("no bump on retire");
+            assert!(after_retire > after_reshape);
             assert_eq!(
                 applied,
                 Applied {
                     retired: vec![4],
+                    configuration_version: Some(after_retire),
                     ..Applied::default()
                 }
             );

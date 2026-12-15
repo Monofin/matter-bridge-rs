@@ -9,8 +9,10 @@
 //! - An endpoint that is gone is retired: removed from the node, out of every
 //!   group, its scenes and its controller-assigned name forgotten.
 //! - An endpoint whose shape (device types, clusters, features) changed is
-//!   removed and added back under the same ID, and ConfigurationVersion is
-//!   bumped, so controllers read its composition again.
+//!   removed and added back under the same ID.
+//!
+//! Any of these bumps ConfigurationVersion, as a restart on the new set would,
+//! so a controller that watches it rather than PartsList reads the node again.
 //! - An endpoint whose shape is the same but whose values changed (its name,
 //!   for example) has every attribute reported again.
 //!
@@ -55,7 +57,8 @@ pub struct Applied {
     pub updated: Vec<u16>,
     /// New shape under the same ID.
     pub reshaped: Vec<u16>,
-    /// The new ConfigurationVersion, when a shape changed.
+    /// The new ConfigurationVersion, when an endpoint was added, retired or
+    /// reshaped.
     pub configuration_version: Option<u32>,
 }
 
@@ -306,7 +309,8 @@ impl<R: Rng + Copy> Changer<'_, R> {
                 }
             }
         }
-        if !applied.reshaped.is_empty() {
+        if !(applied.added.is_empty() && applied.retired.is_empty() && applied.reshaped.is_empty())
+        {
             applied.configuration_version =
                 Some(self.matter.bump_configuration_version(ctx.kv(), ctx)?);
         }
