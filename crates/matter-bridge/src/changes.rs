@@ -16,7 +16,9 @@
 //! A new endpoint is listed in the PartsLists, and ConfigurationVersion
 //! bumped, only once every subscriber has been sent its attributes: Apple
 //! Home builds a bridged accessory's details (maker, model, serial) when it
-//! sees the endpoint listed, and does not update them later.
+//! sees the endpoint listed, and does not update them later. Retirements in
+//! the same update go out first, in a report of their own: Home adds no
+//! accessory from a PartsList change that also removes one.
 //! - An endpoint whose shape is the same but whose values changed (its name,
 //!   for example) has every attribute reported again.
 //!
@@ -227,8 +229,17 @@ impl<R: Rng + Copy> Changer<'_, R> {
         Ok(steps)
     }
 
-    fn apply(&self, ctx: &impl HandlerContext, update: Update) -> Result<(Applied, BTreeSet<u16>)> {
-        let steps = self.plan(&update)?;
+    /// Apply `update`, or with `retire_only` only its retirements.
+    fn apply(
+        &self,
+        ctx: &impl HandlerContext,
+        update: &Update,
+        retire_only: bool,
+    ) -> Result<(Applied, BTreeSet<u16>)> {
+        let mut steps = self.plan(update)?;
+        if retire_only {
+            steps.retain(|_, step| matches!(step, Step::Retire));
+        }
         let mut applied = Applied::default();
         let hold = HoldPartsLists {
             inner: ctx,
@@ -302,9 +313,7 @@ impl<R: Rng + Copy> Changer<'_, R> {
             let features = update.features.only(ep);
             match step {
                 Step::Retire => {
-                    // Held with the additions' PartsLists, which already
-                    // list any endpoint added in this update.
-                    self.node.remove(ep, &hold);
+                    self.node.remove(ep, ctx);
                     self.live.set(ep, None);
                     self.local_identify.set(ep, None);
                     self.view.forget(ep);
@@ -376,6 +385,35 @@ impl<R: Rng + Copy> Changer<'_, R> {
     }
 }
 
+impl<R: Rng + Copy> Changer<'_, R> {
+    /// Apply `update` so that each controller sees retirements, then the
+    /// attributes of new endpoints, then their listing, each in its own
+    /// report. Apple Home adds no accessory from a PartsList change that also
+    /// removes one, and builds an accessory's details when it sees it listed.
+    async fn apply_in_order(&self, ctx: &impl HandlerContext, update: &Update) -> Result<Applied> {
+        let steps = self.plan(update)?;
+        let retires = steps.values().any(|step| matches!(step, Step::Retire));
+        let adds = steps.values().any(|step| matches!(step, Step::Add(_)));
+        let mut retired = Vec::new();
+        if retires && adds {
+            let (first, _) = self.apply(ctx, update, true)?;
+            retired = first.retired;
+            ctx.im_stats().wait_changes_reported().await;
+        }
+        let (mut applied, held) = self.apply(ctx, update, false)?;
+        applied.retired.splice(0..0, retired);
+        if !held.is_empty() {
+            ctx.im_stats().wait_changes_reported().await;
+            for &ep in held.iter() {
+                ctx.notify_attr_changed(ep, DESCRIPTOR, PARTS_LIST);
+            }
+            applied.configuration_version =
+                Some(self.matter.bump_configuration_version(ctx.kv(), ctx)?);
+        }
+        Ok(applied)
+    }
+}
+
 impl<R: Rng + Copy> AsyncHandler for Changer<'_, R> {
     async fn read(&self, _: impl ReadContext, _: impl ReadReply) -> Result<(), DmError> {
         Err(DmErrorCode::Status(ImStatusErrorCode::UnsupportedAttribute).into())
@@ -394,21 +432,7 @@ impl<R: Rng + Copy> AsyncHandler for Changer<'_, R> {
         let updates = self.updates.borrow_mut().take();
         if let Some(mut updates) = updates {
             while let Some((update, reply)) = updates.recv().await {
-                let mut result = self.apply(&ctx, update);
-                if let Ok((applied, held)) = &mut result
-                    && !held.is_empty()
-                {
-                    // Every subscriber gets the new endpoints before they are
-                    // listed: Apple Home builds an accessory's details when it
-                    // sees the endpoint in a PartsList, and keeps them.
-                    ctx.im_stats().wait_changes_reported().await;
-                    for &ep in held.iter() {
-                        ctx.notify_attr_changed(ep, DESCRIPTOR, PARTS_LIST);
-                    }
-                    applied.configuration_version =
-                        Some(self.matter.bump_configuration_version(ctx.kv(), &ctx)?);
-                }
-                let result = result.map(|(applied, _)| applied);
+                let result = self.apply_in_order(&ctx, &update).await;
                 if let Err(e) = &result {
                     eprintln!("Endpoint update refused: {e:#}");
                 }
