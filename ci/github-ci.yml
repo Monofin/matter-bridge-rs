@@ -17,13 +17,6 @@ jobs:
           persist-credentials: false
       - run: rustup default stable
       - run: cargo test --locked --workspace --all-targets
-      - name: Vendored strict fabric persistence and group capacity
-        run: >-
-          cargo test --locked --manifest-path vendor/rs-matter-node-core/Cargo.toml
-          --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5
-          --lib -- --nocapture
-      - name: Vendored interaction model reporters
-        run: cargo test --locked --manifest-path vendor/rs-matter-im/Cargo.toml
   dependencies:
     name: Dependency policy
     runs-on: ubuntu-24.04
@@ -35,10 +28,3 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           arguments: --workspace --locked --all-features
-      - name: Vendored test dependency policy
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
-        with:
-          manifest-path: vendor/rs-matter-node-core/Cargo.toml
-          arguments: >-
-            --config deny.toml --locked
-            --features strict-fabric-storage,groups,max-group-endpoints-per-fabric-128,max-groups-per-fabric-32,max-group-keys-per-fabric-5

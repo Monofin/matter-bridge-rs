@@ -40,11 +40,12 @@ impl Definition {
         out: modes::ModeOptionStructBuilder<P>,
     ) -> Result<P, Error> {
         let label = self.labels.get(index).ok_or(ErrorCode::ConstraintError)?;
-        out.label(label.as_str())?
+        Ok(out
+            .label(label.as_str())?
             .mode(index as u8)?
             .semantic_tags()?
             .end()?
-            .end()
+            .end()?)
     }
 }
 
@@ -97,10 +98,10 @@ impl modes::ClusterAsyncHandler for Modes<'_> {
                 for i in 0..definition.labels.len() {
                     a = definition.write(i, a.push()?)?;
                 }
-                a.end()
+                Ok(a.end()?)
             }
             ArrayAttributeRead::ReadOne(i, a) => definition.write(i as usize, a),
-            ArrayAttributeRead::ReadNone(a) => a.end(),
+            ArrayAttributeRead::ReadNone(a) => Ok(a.end()?),
         }
     }
     async fn current_mode(&self, ctx: impl ReadContext) -> Result<u8, Error> {

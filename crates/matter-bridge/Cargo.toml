@@ -9,10 +9,10 @@ license = "(MIT OR Apache-2.0) AND Apache-2.0"
 # Sizing (fabrics, sessions, exchanges, responders, persistent subscriptions,
 # IM buffers) and strict fabric storage are chosen by each bridge on its own
 # rs-matter, rs-matter-stack and rs-matter-node-core dependencies; Cargo
-# unifies them into this build. A bridge may also patch in the vendored
-# rs-matter-im (exact change tracking, concurrent subscription reporters,
-# latency log; see vendor/rs-matter-im/UPSTREAM.md): this crate works with
-# either it or upstream's.
+# unifies them into this build. All rs-matter crates come from the
+# Monofin/rs-matter fork (branch `monofin`; see its FORK.md): shared dynamic
+# endpoints, strict fabric storage, the 128-endpoint group profile, exact change
+# tracking and concurrent subscription reporters, all meant for upstream.
 [features]
 default = ["groups-scenes", "all-clusters"]
 # Cluster families. Descriptor, Bridged Basic Information, Identify, Boolean
@@ -41,9 +41,8 @@ groups-scenes = [
 ]
 
 [dependencies]
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["std", "rustcrypto", "log"] }
-# Must resolve to the vendored copy: see the README's [patch] note.
-rs-matter-node-core = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", default-features = false, features = ["std", "rustcrypto", "log"] }
+rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", default-features = false }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 rand = { version = "0.10", features = ["std", "std_rng", "sys_rng", "thread_rng"] }
@@ -53,14 +52,14 @@ embassy-futures = "0.1"
 log = "0.4"
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["os"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", features = ["os"] }
 embassy-time = { version = "0.5", features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 # The zigbee-matter-rs production profile, so the crate's own tests run at bridge scale.
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
-rs-matter-node-core = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["strict-fabric-storage"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
+rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", default-features = false, features = ["strict-fabric-storage"] }
 # Two IM buffers per responder (16) plus one per concurrent subscription
-# reporter (rs_matter_im::REPORTERS, 8): see vendor/rs-matter-im/UPSTREAM.md.
-rs-matter-stack = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", default-features = false, features = ["max-im-buffers-64"] }
+# reporter (rs_matter_im::REPORTERS, 8): see the fork's FORK.md.
+rs-matter-stack = { git = "https://github.com/Monofin/rs-matter", rev = "283857b1cfb86981f7f0f22b110e910ba6125bd9", default-features = false, features = ["max-im-buffers-64"] }

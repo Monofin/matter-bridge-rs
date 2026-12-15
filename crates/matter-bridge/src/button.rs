@@ -72,7 +72,7 @@ impl switch::ClusterHandler for Switch {
                             event.start_struct(&EVENT_DATA_TAG)?;
                             event.u8(&TLVTag::Context(0), 1)?;
                             event.u8(&TLVTag::Context(1), count)?;
-                            Ok(event.end_container()?)
+                            event.end_container()
                         },
                     )?;
                 }

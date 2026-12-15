@@ -103,7 +103,7 @@ impl Accuracy {
         ty: MeasurementTypeEnum,
         b: MeasurementAccuracyStructBuilder<P>,
     ) -> Result<P, Error> {
-        b.measurement_type(ty)?
+        Ok(b.measurement_type(ty)?
             .measured(true)?
             .min_measured_value(self.minimum)?
             .max_measured_value(self.maximum)?
@@ -119,7 +119,7 @@ impl Accuracy {
             .fixed_typical(None)?
             .end()?
             .end()?
-            .end()
+            .end()?)
     }
 }
 pub(crate) struct Electrical<'a> {
@@ -257,7 +257,7 @@ impl power::ClusterHandler for Electrical<'_> {
                 for (ty, calibration) in quantities {
                     a = calibration.write(ty, a.push()?)?;
                 }
-                a.end()
+                Ok(a.end()?)
             }
             ArrayAttributeRead::ReadOne(index, e) => {
                 let (ty, cal) = quantities
@@ -265,7 +265,7 @@ impl power::ClusterHandler for Electrical<'_> {
                     .ok_or(ErrorCode::ConstraintError)?;
                 cal.write(ty, e)
             }
-            ArrayAttributeRead::ReadNone(a) => a.end(),
+            ArrayAttributeRead::ReadNone(a) => Ok(a.end()?),
         }
     }
 }
@@ -329,7 +329,7 @@ impl Electrical<'_> {
             .get(&(path.0, path.2))
             .copied()
             .ok_or(ErrorCode::InvalidState)?;
-        b.non_null()?
+        Ok(b.non_null()?
             .energy(value)?
             .start_timestamp(None)?
             .end_timestamp(Some(stamp))?
@@ -337,7 +337,7 @@ impl Electrical<'_> {
             .end_systime(None)?
             .apparent_energy(None)?
             .reactive_energy(None)?
-            .end()
+            .end()?)
     }
 }
 
@@ -374,7 +374,7 @@ pub(crate) fn publish_snapshot(
             w.i64(&TLVTag::Context(0), value)?;
             w.u32(&TLVTag::Context(2), stamp)?;
             w.end_container()?;
-            Ok(w.end_container()?)
+            w.end_container()
         },
     )?;
     Ok(stamp)

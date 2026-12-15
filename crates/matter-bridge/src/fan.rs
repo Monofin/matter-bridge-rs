@@ -27,7 +27,7 @@ pub(crate) fn load_intents(
     kv: impl rs_matter::persist::KvBlobStoreAccess,
 ) -> Result<BTreeMap<u16, u8>, Error> {
     Ok(Persist::strict(kv)
-        .load(INTENTS_KEY, |buf| {
+        .load(INTENTS_KEY, |buf| -> Result<_, Error> {
             if buf.first() != Some(&1) || (buf.len() - 1) % 3 != 0 {
                 return Err(ErrorCode::InvalidData.into());
             }

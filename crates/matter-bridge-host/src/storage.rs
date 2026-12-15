@@ -1,9 +1,6 @@
 //! Durable per-key Matter storage. The lock lives as long as the store.
 //! Compatible filenames retain existing commissioned fabric identities.
-use rs_matter::{
-    error::{Error, ErrorCode},
-    persist::KvBlobStore,
-};
+use rs_matter::persist::{KvBlobStore, PersistError, PersistErrorCode};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -84,9 +81,10 @@ impl FabricStore {
         self.failed.subscribe()
     }
 
-    fn persist(&self, write: impl FnOnce() -> io::Result<()>) -> Result<(), Error> {
+    fn persist(&self, write: impl FnOnce() -> io::Result<()>) -> Result<(), PersistError> {
         if *self.failed.borrow() {
-            return Err(ErrorCode::InvalidState.into());
+            // A store that failed once refuses every later write as an I/O failure.
+            return Err(PersistErrorCode::Io.into());
         }
         if let Err(error) = write() {
             // Some upstream clusters mutate RAM before writing credentials or ACLs.
@@ -107,7 +105,7 @@ impl FabricStore {
 }
 
 impl KvBlobStore for FabricStore {
-    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, Error> {
+    fn load<'a>(&mut self, key: u16, buf: &'a mut [u8]) -> Result<Option<&'a [u8]>, PersistError> {
         let mut file = match regular(&self.key(key), OpenOptions::new().read(true)) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -124,12 +122,12 @@ impl KvBlobStore for FabricStore {
         }
         let mut extra = [0];
         if file.read(&mut extra)? != 0 {
-            return Err(ErrorCode::BufferTooSmall.into());
+            return Err(PersistErrorCode::BufferTooSmall.into());
         }
         Ok(Some(&buf[..len]))
     }
 
-    fn store(&mut self, key: u16, data: &[u8], _: &mut [u8]) -> Result<(), Error> {
+    fn store(&mut self, key: u16, data: &[u8], _: &mut [u8]) -> Result<(), PersistError> {
         self.persist(|| {
             let path = self.key(key);
             let pending = path.with_extension("pending");
@@ -148,7 +146,7 @@ impl KvBlobStore for FabricStore {
         })
     }
 
-    fn remove(&mut self, key: u16, _: &mut [u8]) -> Result<(), Error> {
+    fn remove(&mut self, key: u16, _: &mut [u8]) -> Result<(), PersistError> {
         self.persist(|| {
             match fs::remove_file(self.key(key)) {
                 Ok(()) => self.sync_directory(),

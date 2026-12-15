@@ -186,10 +186,11 @@ impl occupancy::ClusterAsyncHandler for Radar<'_> {
         out: occupancy::HoldTimeLimitsStructBuilder<P>,
     ) -> Result<P, Error> {
         let limits = self.limits(ctx.attr().endpoint_id)?;
-        out.hold_time_min(limits.minimum)?
+        Ok(out
+            .hold_time_min(limits.minimum)?
             .hold_time_max(limits.maximum)?
             .hold_time_default(limits.default)?
-            .end()
+            .end()?)
     }
     async fn set_hold_time(&self, ctx: impl WriteContext, value: u16) -> Result<(), Error> {
         if !self

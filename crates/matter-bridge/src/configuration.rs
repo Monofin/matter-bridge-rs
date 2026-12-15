@@ -5,10 +5,9 @@ use crate::{Kind, Operation, model::View, power::dispatch};
 use rs_matter::{
     attributes,
     dm::{
-        Access, AsyncHandler, Attribute, Cluster, Command, InvokeContext, InvokeReply,
-        MatchContext, Quality, ReadContext, ReadReply, Reply,
+        Access, AsyncHandler, Attribute, Cluster, Command, DmError, DmErrorCode, ImStatusErrorCode,
+        InvokeContext, InvokeReply, MatchContext, Quality, ReadContext, ReadReply, Reply,
     },
-    error::{Error, ErrorCode},
 };
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -111,37 +110,37 @@ pub(crate) struct Configuration<'a> {
     pub requests: crate::Commands,
 }
 impl AsyncHandler for Configuration<'_> {
-    async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), Error> {
+    async fn read(&self, ctx: impl ReadContext, reply: impl ReadReply) -> Result<(), DmError> {
         if let Some(writer) = reply.with_dataver(self.view.measurement_version.get())? {
             if ctx.attr().is_system() {
                 ctx.attr()
                     .cluster(ctx.metadata(), |cluster| cluster.read(ctx.attr(), writer))
             } else {
-                writer.set(self.view.read::<i64>(ctx)?)
+                Ok(writer.set(self.view.read::<i64>(ctx)?)?)
             }
         } else {
             Ok(())
         }
     }
-    async fn invoke(&self, ctx: impl InvokeContext, _: impl InvokeReply) -> Result<(), Error> {
+    async fn invoke(&self, ctx: impl InvokeContext, _: impl InvokeReply) -> Result<(), DmError> {
         if ctx.cmd().cmd_id != 0 {
-            return Err(ErrorCode::CommandNotFound.into());
+            return Err(DmErrorCode::Status(ImStatusErrorCode::UnsupportedCommand).into());
         }
         let endpoint = ctx.cmd().endpoint_id;
         let id = ctx.data().structure()?.find_ctx(0)?.u32()?;
         let value = ctx.data().structure()?.find_ctx(1)?.i64()?;
         let Some(Kind::DeviceConfiguration(mask)) = self.kinds.get(&endpoint) else {
-            return Err(ErrorCode::InvalidState.into());
+            return Err(DmErrorCode::Status(ImStatusErrorCode::Failure).into());
         };
         if !enabled(*mask, id) || !field(id).is_some_and(|f| f.writable) {
-            return Err(ErrorCode::ConstraintError.into());
+            return Err(DmErrorCode::Status(ImStatusErrorCode::ConstraintError).into());
         }
-        dispatch(
+        Ok(dispatch(
             &self.requests,
             endpoint,
             Operation::Configure { field: id, value },
         )
-        .await
+        .await?)
     }
     fn bump_dataver(&self, _: impl MatchContext) {
         self.view.measurement_version.changed();

@@ -25,8 +25,8 @@ use rs_matter::dm::clusters::acl::notify_auxiliary_access_updated;
 use rs_matter::dm::clusters::identify::IdentifyStatus;
 use rs_matter::dm::{Cluster, Dataver, InvokeContext, ReadContext};
 use rs_matter::error::{Error, ErrorCode};
-use rs_matter::fabric::FabricPersist;
-use rs_matter::im::encoding::IMStatusCode;
+use rs_matter::fabric::{FabricErrorCode, FabricPersist};
+use rs_matter::im::encoding::{ImStatusCode, ImStatusErrorCode};
 use rs_matter::tlv::{Nullable, TLVBuilderParent};
 use rs_matter::{Matter, MatterState, with};
 
@@ -178,13 +178,13 @@ impl GroupsHandler<'_> {
         fab_idx: NonZeroU8,
         group_id: u16,
         group_name: &str,
-    ) -> Result<IMStatusCode, Error> {
+    ) -> Result<ImStatusCode, Error> {
         let mut persist = FabricPersist::strict(ctx.kv());
 
         let status = ctx.transaction_id().with_state(self.matter, |state| {
             // Check if group security material is available
             if !Self::has_group_material(state, fab_idx, group_id)? {
-                return Ok((IMStatusCode::UnsupportedAccess, false));
+                return Ok((ImStatusErrorCode::UnsupportedAccess.into(), false));
             }
 
             // Add or update group membership
@@ -207,21 +207,21 @@ impl GroupsHandler<'_> {
                     if !state.failsafe.is_armed_for(fab_idx.get()) {
                         if let Err(error) = persist.store(fabric) {
                             *fabric.groups_mut() = previous;
-                            return Err(error);
+                            return Err(error.into());
                         }
                     }
 
                     self.matter.transport().notify_groups_changed();
 
-                    Ok((IMStatusCode::Success, aux_touched))
+                    Ok((ImStatusCode::Success, aux_touched))
                 }
-                Err(e) if e.code() == ErrorCode::ResourceExhausted => {
+                Err(e) if e.code() == FabricErrorCode::TableFull => {
                     *fabric.groups_mut() = previous;
-                    Ok((IMStatusCode::ResourceExhausted, false))
+                    Ok((ImStatusErrorCode::ResourceExhausted.into(), false))
                 }
                 Err(e) => {
                     *fabric.groups_mut() = previous;
-                    return Err(e);
+                    Err(e)?
                 }
             }
         })?;
@@ -229,7 +229,7 @@ impl GroupsHandler<'_> {
         persist.run()?;
 
         let (status, aux_touched) = status;
-        if aux_touched && matches!(status, IMStatusCode::Success) {
+        if aux_touched && matches!(status, ImStatusCode::Success) {
             self.notify_aux(ctx, fab_idx);
         }
 
@@ -267,15 +267,15 @@ impl ClusterHandler for GroupsHandler<'_> {
 
         // Validate constraints
         if (group_id == 0) || (group_name.len() > 16) {
-            return response
-                .status(IMStatusCode::ConstraintError as u8)?
+            return Ok(response
+                .status(ImStatusErrorCode::ConstraintError as u8)?
                 .group_id(group_id)?
-                .end();
+                .end()?);
         }
 
         let status = self.add_group(&ctx, fab_idx, group_id, group_name)?;
 
-        response.status(status as u8)?.group_id(group_id)?.end()
+        Ok(response.status(status.to_u8())?.group_id(group_id)?.end()?)
     }
 
     fn handle_view_group<P: TLVBuilderParent>(
@@ -289,11 +289,11 @@ impl ClusterHandler for GroupsHandler<'_> {
 
         // Validate constraints
         if group_id == 0 {
-            return response
-                .status(IMStatusCode::ConstraintError as u8)?
+            return Ok(response
+                .status(ImStatusErrorCode::ConstraintError as u8)?
                 .group_id(group_id)?
                 .group_name("")?
-                .end();
+                .end()?);
         }
 
         ctx.transaction_id().with_state(self.matter, |state| {
@@ -303,19 +303,19 @@ impl ClusterHandler for GroupsHandler<'_> {
             let endpoint_id = ctx.cmd().endpoint_id;
             if let Some(entry) = fabric.groups().get(group_id) {
                 if entry.endpoints.contains(&endpoint_id) {
-                    return response
-                        .status(IMStatusCode::Success as u8)?
+                    return Ok(response
+                        .status(ImStatusCode::Success.to_u8())?
                         .group_id(group_id)?
                         .group_name(entry.group_name.as_str())?
-                        .end();
+                        .end()?);
                 }
             }
 
-            response
-                .status(IMStatusCode::NotFound as u8)?
+            Ok(response
+                .status(ImStatusErrorCode::NotFound as u8)?
                 .group_id(group_id)?
                 .group_name("")?
-                .end()
+                .end()?)
         })
     }
 
@@ -355,7 +355,7 @@ impl ClusterHandler for GroupsHandler<'_> {
                 }
             }
 
-            group_list.end()?.end()
+            Ok(group_list.end()?.end()?)
         })
     }
 
@@ -374,7 +374,7 @@ impl ClusterHandler for GroupsHandler<'_> {
         let status = ctx.transaction_id().with_state(self.matter, |state| {
             // Step 1: Validate constraints
             if group_id == 0 {
-                return Ok((IMStatusCode::ConstraintError, false));
+                return Ok((ImStatusErrorCode::ConstraintError.into(), false));
             }
 
             // Removing an endpoint from a group with auxiliary ACL
@@ -394,26 +394,26 @@ impl ClusterHandler for GroupsHandler<'_> {
                 if !state.failsafe.is_armed_for(fab_idx.get()) {
                     if let Err(error) = persist.store(fabric) {
                         *fabric.groups_mut() = previous;
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
 
                 self.matter.transport().notify_groups_changed();
 
-                Ok((IMStatusCode::Success, aux_touched))
+                Ok((ImStatusCode::Success, aux_touched))
             } else {
-                Ok((IMStatusCode::NotFound, false))
+                Ok((ImStatusErrorCode::NotFound.into(), false))
             }
         })?;
 
         persist.run()?;
 
         let (status, aux_touched) = status;
-        if aux_touched && matches!(status, IMStatusCode::Success) {
+        if aux_touched && matches!(status, ImStatusCode::Success) {
             self.notify_aux(&ctx, fab_idx);
         }
 
-        response.status(status as u8)?.group_id(group_id)?.end()
+        Ok(response.status(status.to_u8())?.group_id(group_id)?.end()?)
     }
 
     fn handle_remove_all_groups(&self, ctx: impl InvokeContext) -> Result<(), Error> {
@@ -436,7 +436,7 @@ impl ClusterHandler for GroupsHandler<'_> {
             if !state.failsafe.is_armed_for(fab_idx.get()) {
                 if let Err(error) = persist.store(fabric) {
                     *fabric.groups_mut() = previous;
-                    return Err(error);
+                    return Err(error.into());
                 }
             }
 

@@ -82,11 +82,6 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-// The vendored node core (strict fabric storage, bridge group capacity) is
-// required. A consumer without the [patch] entry fails to compile here instead
-// of silently building the upstream package.
-const _: () = rs_matter_node_core::MATTER_BRIDGE_VENDORED;
-
 #[derive(Clone, Copy)]
 pub struct Sample {
     pub value: Option<i64>,
