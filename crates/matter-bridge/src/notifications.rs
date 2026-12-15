@@ -32,8 +32,8 @@ struct Slot {
     pending: bool,
 }
 
-/// All storage is allocated from the immutable endpoint inventory at startup.
-/// Only dirty markers are retained: a pending notification always reads the
+/// Storage follows the served endpoints: allocated for them at startup and
+/// kept in step by [`Readiness::serve`]. Only dirty markers are retained: a pending notification always reads the
 /// current projection, including unknown values after expiry, never an old sample.
 pub(crate) struct Readiness {
     slots: BTreeMap<AttributePath, Slot>,
@@ -42,23 +42,34 @@ pub(crate) struct Readiness {
 
 impl Readiness {
     pub fn new(paths: impl IntoIterator<Item = AttributePath>) -> Self {
+        let mut readiness = Self {
+            slots: BTreeMap::new(),
+            color_timers: BTreeMap::new(),
+        };
+        readiness.serve(paths);
+        readiness
+    }
+
+    /// The bridge now serves `paths`: keep the state of the endpoints that
+    /// stay, start new ones afresh and drop the rest.
+    pub fn serve(&mut self, paths: impl IntoIterator<Item = AttributePath>) {
         let paths: Vec<_> = paths.into_iter().collect();
-        Self {
-            slots: paths
-                .iter()
-                .copied()
-                .filter(|(_, cluster, attribute)| {
-                    *cluster == 0x90 && matches!(*attribute, 4..=14 | 17)
-                        || color_coordinate(*cluster, *attribute)
-                })
-                .map(|path| (path, Slot::default()))
-                .collect(),
-            color_timers: paths
-                .into_iter()
-                .filter(|&(_, cl, attr)| cl == 0x300 && attr == 2)
-                .map(|(ep, _, _)| (ep, ColorTimer::default()))
-                .collect(),
-        }
+        let mut slots = std::mem::take(&mut self.slots);
+        self.slots = paths
+            .iter()
+            .copied()
+            .filter(|(_, cluster, attribute)| {
+                *cluster == 0x90 && matches!(*attribute, 4..=14 | 17)
+                    || color_coordinate(*cluster, *attribute)
+            })
+            .map(|path| (path, slots.remove(&path).unwrap_or_default()))
+            .collect();
+        let mut timers = std::mem::take(&mut self.color_timers);
+        self.color_timers = paths
+            .into_iter()
+            .filter(|&(_, cl, attr)| cl == 0x300 && attr == 2)
+            .map(|(ep, _, _)| (ep, timers.remove(&ep).unwrap_or_default()))
+            .collect();
     }
 
     /// Colour RemainingTime is not a countdown subscription. Report starts and

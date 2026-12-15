@@ -185,47 +185,8 @@ impl<const N: usize, const M: usize> SceneStore<N, M> {
         let mut tables = BTreeMap::new();
         let mut keys = BTreeMap::new();
         for endpoint in endpoints {
-            let mut found = None;
-            for key in candidate_keys(endpoint) {
-                let occupied = persistence.load_tlv::<Partition<N, M>>(key)?;
-                match occupied {
-                    Some(mut partition)
-                        if partition.owners.is_some()
-                            && partition.incarnation.is_some()
-                            && partition.endpoint == endpoint =>
-                    {
-                        partition.retain_authority(&ownership);
-                        found = Some((key, partition.inner));
-                        break;
-                    }
-                    Some(partition) => {
-                        // Never attach an unowned legacy table to whoever now
-                        // occupies that local fabric index. Keep its blob intact.
-                        legacy_found |=
-                            partition.owners.is_none() || partition.incarnation.is_none();
-                    }
-                    None => {
-                        let inner = ScenesStateInner::new();
-                        // Commit this complete partition before publishing it. If
-                        // startup is interrupted, it wins over the legacy copy.
-                        persistence.store_tlv(
-                            key,
-                            PartitionRef {
-                                endpoint,
-                                inner: &inner,
-                                ownership: &ownership,
-                            },
-                        )?;
-                        found = Some((key, inner));
-                        break;
-                    }
-                }
-            }
-            let (key, mut inner) = found.ok_or(ErrorCode::ResourceExhausted)?;
-            for current in &mut inner.current_per_fabric {
-                current.valid = false;
-            }
-            inner.bump_info_dataver();
+            let (key, inner) =
+                Self::open(&mut persistence, &ownership, endpoint, &mut legacy_found)?;
             tables.insert(endpoint, inner);
             keys.insert(endpoint, key);
         }
@@ -237,6 +198,88 @@ impl<const N: usize, const M: usize> SceneStore<N, M> {
         self.ownership = ownership;
         self.tables = tables;
         self.keys = keys;
+        Ok(())
+    }
+
+    /// Find the partition of `endpoint`, or commit an empty one.
+    fn open<K: KvBlobStoreAccess>(
+        persistence: &mut Persist<K>,
+        ownership: &Ownership,
+        endpoint: u16,
+        legacy_found: &mut bool,
+    ) -> Result<(u16, ScenesStateInner<N, M>), Error> {
+        let mut found = None;
+        for key in candidate_keys(endpoint) {
+            let occupied = persistence.load_tlv::<Partition<N, M>>(key)?;
+            match occupied {
+                Some(mut partition)
+                    if partition.owners.is_some()
+                        && partition.incarnation.is_some()
+                        && partition.endpoint == endpoint =>
+                {
+                    partition.retain_authority(ownership);
+                    found = Some((key, partition.inner));
+                    break;
+                }
+                Some(partition) => {
+                    // Never attach an unowned legacy table to whoever now
+                    // occupies that local fabric index. Keep its blob intact.
+                    *legacy_found |= partition.owners.is_none() || partition.incarnation.is_none();
+                }
+                None => {
+                    let inner = ScenesStateInner::new();
+                    // Commit this complete partition before publishing it. If
+                    // startup is interrupted, it wins over the legacy copy.
+                    persistence.store_tlv(
+                        key,
+                        PartitionRef {
+                            endpoint,
+                            inner: &inner,
+                            ownership,
+                        },
+                    )?;
+                    found = Some((key, inner));
+                    break;
+                }
+            }
+        }
+        let (key, mut inner) = found.ok_or(ErrorCode::ResourceExhausted)?;
+        for current in &mut inner.current_per_fabric {
+            current.valid = false;
+        }
+        inner.bump_info_dataver();
+        Ok((key, inner))
+    }
+
+    /// Serve the scenes of `endpoint`, which the bridge started serving
+    /// after [`load`](Self::load). Its stored partition, if any, is used.
+    pub fn configure(&mut self, kv: impl KvBlobStoreAccess, endpoint: u16) -> Result<(), Error> {
+        if self.tables.contains_key(&endpoint) {
+            return Ok(());
+        }
+        let mut persistence = Persist::strict(&kv);
+        let mut legacy_found = false;
+        let (key, inner) = Self::open(
+            &mut persistence,
+            &self.ownership,
+            endpoint,
+            &mut legacy_found,
+        )?;
+        self.configured.insert(endpoint);
+        self.tables.insert(endpoint, inner);
+        self.keys.insert(endpoint, key);
+        Ok(())
+    }
+
+    /// Stop serving the scenes of a retired endpoint and remove its partition
+    /// durably, so its scenes cannot come back.
+    pub fn retire(&mut self, kv: impl KvBlobStoreAccess, endpoint: u16) -> Result<(), Error> {
+        if let Some(&key) = self.keys.get(&endpoint) {
+            Persist::strict(&kv).remove(key)?;
+        }
+        self.configured.remove(&endpoint);
+        self.tables.remove(&endpoint);
+        self.keys.remove(&endpoint);
         Ok(())
     }
 

@@ -13,7 +13,7 @@ use rs_matter::{
     tlv::{Nullable, TLVBuilderParent, Utf8StrBuilder},
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
@@ -51,11 +51,11 @@ impl Definition {
 
 pub(crate) struct Modes<'a> {
     pub view: Rc<View>,
-    pub definitions: &'a BTreeMap<u16, Definition>,
+    pub definitions: &'a crate::live::Table<Definition>,
     pub requests: crate::Commands,
 }
 impl Modes<'_> {
-    fn definition(&self, endpoint: u16) -> Result<&Definition, Error> {
+    fn definition(&self, endpoint: u16) -> Result<Definition, Error> {
         self.definitions
             .get(&endpoint)
             .ok_or(ErrorCode::InvalidState.into())

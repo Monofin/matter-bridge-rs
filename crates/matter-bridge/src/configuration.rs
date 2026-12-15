@@ -9,7 +9,7 @@ use rs_matter::{
         InvokeContext, InvokeReply, MatchContext, Quality, ReadContext, ReadReply, Reply,
     },
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 pub const CLUSTER_ID: u32 = 0xfff1_fc00;
 /// IDs and units are API, independent of the physical device's datapoint IDs.
@@ -106,7 +106,7 @@ pub fn metadata(mask: u32) -> Cluster<'static> {
 }
 pub(crate) struct Configuration<'a> {
     pub view: Rc<View>,
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
     pub requests: crate::Commands,
 }
 impl AsyncHandler for Configuration<'_> {
@@ -132,7 +132,7 @@ impl AsyncHandler for Configuration<'_> {
         let Some(Kind::DeviceConfiguration(mask)) = self.kinds.get(&endpoint) else {
             return Err(DmErrorCode::Status(ImStatusErrorCode::Failure).into());
         };
-        if !enabled(*mask, id) || !field(id).is_some_and(|f| f.writable) {
+        if !enabled(mask, id) || !field(id).is_some_and(|f| f.writable) {
             return Err(DmErrorCode::Status(ImStatusErrorCode::ConstraintError).into());
         }
         Ok(dispatch(

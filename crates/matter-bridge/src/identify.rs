@@ -37,7 +37,7 @@ impl From<Presentation> for id::IdentifyTypeEnum {
 }
 
 pub(crate) struct Identify<'a> {
-    pub methods: &'a BTreeMap<u16, Presentation>,
+    pub methods: &'a crate::live::Table<Presentation>,
     pub input: watch::Receiver<Samples>,
     pub requests: crate::Commands,
     pub version: Dataver,
@@ -73,7 +73,6 @@ impl id::ClusterAsyncHandler for Identify<'_> {
     async fn identify_type(&self, ctx: impl ReadContext) -> Result<id::IdentifyTypeEnum, Error> {
         self.methods
             .get(&ctx.attr().endpoint_id)
-            .copied()
             .map(Into::into)
             .ok_or(ErrorCode::InvalidState.into())
     }
@@ -121,7 +120,7 @@ impl id::ClusterAsyncHandler for Identify<'_> {
             let mut next = None::<Instant>;
             {
                 let samples = rx.borrow_and_update();
-                for &ep in self.methods.keys() {
+                for ep in self.methods.keys() {
                     let current = samples.get(&(ep, 3, 0)).and_then(|sample| {
                         let value = remaining(sample, now, self.freshness)?;
                         let expires = sample.received + self.freshness;

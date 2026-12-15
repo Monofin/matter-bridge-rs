@@ -488,3 +488,37 @@ impl ClusterHandler for GroupsHandler<'_> {
         Ok(())
     }
 }
+
+/// Take a retired endpoint out of every group of every fabric, durably, so a
+/// group command can no longer address it. Like RemoveAllGroups, a fabric whose
+/// fail-safe is armed keeps the change in memory until commissioning completes.
+pub(crate) fn retire_endpoint(
+    matter: &Matter<'_>,
+    kv: impl rs_matter::persist::KvBlobStoreAccess,
+    endpoint: u16,
+) -> Result<(), Error> {
+    let mut persist = FabricPersist::strict(kv);
+    let changed = matter.with_state(|state| -> Result<bool, Error> {
+        let fabrics: Vec<_> = state.fabrics.iter().map(|f| f.fab_idx()).collect();
+        let mut changed = false;
+        for fab_idx in fabrics {
+            let armed = state.failsafe.is_armed_for(fab_idx.get());
+            let fabric = state.fabrics.fabric_mut(fab_idx)?;
+            let previous = snapshot(fabric.groups())?;
+            if !fabric.groups_mut().remove(endpoint, None) {
+                continue;
+            }
+            changed = true;
+            if !armed && let Err(error) = persist.store(fabric) {
+                *fabric.groups_mut() = previous;
+                return Err(error.into());
+            }
+        }
+        Ok(changed)
+    })?;
+    persist.run()?;
+    if changed {
+        matter.transport().notify_groups_changed();
+    }
+    Ok(())
+}

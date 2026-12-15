@@ -820,6 +820,32 @@ impl<const N: usize, const M: usize> ScenesState<N, M> {
         self.inner.lock(|cell| cell.borrow_mut().load(kv))
     }
 
+    /// Serve the scenes of an endpoint added while the bridge serves.
+    pub(crate) fn configure(
+        &self,
+        kv: impl KvBlobStoreAccess,
+        endpoint: EndptId,
+    ) -> Result<(), Error> {
+        self.inner
+            .lock(|cell| cell.borrow_mut().configure(kv, endpoint))
+    }
+
+    /// Forget the scenes of a retired endpoint, durably.
+    pub(crate) fn retire(
+        &self,
+        kv: impl KvBlobStoreAccess,
+        endpoint: EndptId,
+    ) -> Result<(), Error> {
+        self.inner
+            .lock(|cell| cell.borrow_mut().retire(kv, endpoint))?;
+        self.pending.borrow_mut().remove(&endpoint);
+        self.table_epochs
+            .borrow_mut()
+            .retain(|(_, ep), _| *ep != endpoint);
+        self.wake.send_modify(|v| *v = v.wrapping_add(1));
+        Ok(())
+    }
+
     fn revoke(&self, kv: impl KvBlobStoreAccess, fabric: Option<NonZeroU8>) -> Result<(), Error> {
         self.inner
             .lock(|cell| cell.borrow_mut().remove_fabric(kv, fabric))?;

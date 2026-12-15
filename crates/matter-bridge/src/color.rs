@@ -12,7 +12,7 @@ use rs_matter::{
     tlv::Nullable,
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -201,15 +201,15 @@ impl ColorCommand {
 pub(crate) struct Color<'a> {
     pub view: Rc<View>,
     pub requests: crate::Commands,
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
     pub input: tokio::sync::watch::Receiver<crate::Samples>,
     pub freshness: std::time::Duration,
 }
 impl Color<'_> {
     fn features(&self, ep: u16) -> Result<ColorFeatures, Error> {
         match self.kinds.get(&ep) {
-            Some(Kind::ColorTemperatureLight(limits)) => Ok((*limits).into()),
-            Some(Kind::ExtendedColorLight(features)) => Ok(*features),
+            Some(Kind::ColorTemperatureLight(limits)) => Ok(limits.into()),
+            Some(Kind::ExtendedColorLight(features)) => Ok(features),
             _ => Err(ErrorCode::InvalidState.into()),
         }
     }

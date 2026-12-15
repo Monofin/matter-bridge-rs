@@ -52,7 +52,7 @@ pub fn verify_kv_state(
     fabrics.load_persist(&mut reader, &mut buf)?;
     let count = fabrics.iter().count();
     anyhow::ensure!(count != 0, "backup has no commissioned fabric");
-    let labels = std::collections::BTreeMap::new();
+    let labels = crate::live::Table::new(std::collections::BTreeMap::new());
     crate::labels::Labels::load(&labels, kinds.keys().copied(), &mut reader)?;
     let scratch = Mutex::new(RefCell::new([0; KV_BUF_SIZE]));
     let access = SharedKvBlobStore::new(

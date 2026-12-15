@@ -50,6 +50,26 @@ pub async fn serve_with_features(
     gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
     requests: tokio::sync::mpsc::Sender<Request>,
 ) -> Result<()> {
+    serve_with_updates(
+        settings, fabric_dir, kinds, features, rx, gestures, requests, None,
+    )
+    .await
+}
+
+/// [`serve_with_features`], applying each [`Update`] from `updates` while it
+/// serves: bridged endpoints are added, retired, renamed and changed without
+/// a restart.
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_updates(
+    settings: Instance<'_>,
+    fabric_dir: &Path,
+    kinds: &BTreeMap<u16, Kind>,
+    features: &EndpointFeatures,
+    rx: watch::Receiver<Samples>,
+    gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
+    requests: tokio::sync::mpsc::Sender<Request>,
+    updates: Option<Updates>,
+) -> Result<()> {
     let store = FabricStore::open(fabric_dir)?;
     let storage_failed = Some(store.failures());
     let composition = CompositionFile::in_dir(fabric_dir);
@@ -61,6 +81,7 @@ pub async fn serve_with_features(
             network: std_network(None),
             basic_info: None,
             composition: Some(&composition),
+            updates,
         },
         kinds,
         features,

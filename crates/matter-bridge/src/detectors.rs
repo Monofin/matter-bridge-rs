@@ -11,14 +11,11 @@ use rs_matter::{
 use std::rc::Rc;
 
 pub(crate) struct BooleanState(pub Rc<View>);
-pub(crate) struct Occupancy<'a>(
-    pub Rc<View>,
-    pub &'a std::collections::BTreeMap<u16, crate::Kind>,
-);
+pub(crate) struct Occupancy<'a>(pub Rc<View>, pub &'a crate::live::Table<crate::Kind>);
 impl Occupancy<'_> {
     fn technology(&self, ctx: impl ReadContext) -> Result<Technology, Error> {
         match self.1.get(&ctx.attr().endpoint_id) {
-            Some(crate::Kind::Occupancy(t)) => Ok(*t),
+            Some(crate::Kind::Occupancy(t)) => Ok(t),
             _ => Err(ErrorCode::InvalidState.into()),
         }
     }

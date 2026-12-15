@@ -60,7 +60,7 @@ use rs_matter::{
     Matter, clusters, devices,
     dm::{
         Async, Cluster, DataModel, Dataver, EmptyHandler, Endpoint, HandlerContext, InvokeContext,
-        Node, ReadContext, WriteContext,
+        ReadContext, WriteContext,
         clusters::{
             decl::{
                 bridged_device_basic_information as basic, flow_measurement as flow,
@@ -98,9 +98,18 @@ pub(crate) struct View {
     pub(crate) values: RefCell<BTreeMap<crate::AttributePath, i64>>,
     pub(crate) measurement_version: Dataver,
     basic_version: Dataver,
-    pub(crate) false_when_unknown: std::collections::BTreeSet<u16>,
+    /// A copy of the composition's, kept in step by the change applier.
+    pub(crate) false_when_unknown: crate::live::Set,
 }
 impl View {
+    /// Drop what is known about a retired or reshaped endpoint.
+    pub(crate) fn forget(&self, ep: u16) {
+        self.reachable.borrow_mut().remove(&ep);
+        self.values.borrow_mut().retain(|&(e, _, _), _| e != ep);
+        self.energy_seconds
+            .borrow_mut()
+            .retain(|&(e, _), _| e != ep);
+    }
     pub(crate) fn read<T: TryFrom<i64>>(
         &self,
         ctx: impl ReadContext,
@@ -425,13 +434,14 @@ pub fn endpoints<'a>(
 }
 
 struct Basic<'a> {
-    labels: std::cell::RefCell<crate::labels::Labels<'a>>,
-    names: &'a BTreeMap<u16, (String, String)>,
-    unique_ids: &'a BTreeMap<u16, String>,
-    serials: &'a BTreeMap<u16, String>,
+    labels: Rc<RefCell<crate::labels::Labels<'a>>>,
+    names: &'a crate::live::Table<(String, String)>,
+    unique_ids: &'a crate::live::Table<String>,
+    serials: &'a crate::live::Table<String>,
     view: Rc<View>,
     instance: &'a str,
-    kinds: &'a BTreeMap<u16, Kind>,
+    kinds: &'a crate::live::Table<Kind>,
+    generation: watch::Receiver<u64>,
     input: watch::Receiver<Samples>,
     freshness: Duration,
 }
@@ -458,7 +468,7 @@ impl basic::ClusterHandler for Basic<'_> {
         ctx: impl ReadContext,
         out: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
-        Ok(out.set(self.labels.borrow().get(ctx.attr().endpoint_id))?)
+        Ok(out.set(&self.labels.borrow().get(ctx.attr().endpoint_id))?)
     }
     fn set_node_label(&self, ctx: impl WriteContext, value: &str) -> Result<(), Error> {
         use rs_matter::persist::KvBlobStoreAccess;
@@ -474,8 +484,9 @@ impl basic::ClusterHandler for Basic<'_> {
         let name = self
             .names
             .get(&ctx.attr().endpoint_id)
-            .map_or("", |n| n.0.as_str());
-        Ok(out.set(name)?)
+            .map(|n| n.0)
+            .unwrap_or_default();
+        Ok(out.set(&name)?)
     }
     fn product_name<P: TLVBuilderParent>(
         &self,
@@ -485,8 +496,9 @@ impl basic::ClusterHandler for Basic<'_> {
         let name = self
             .names
             .get(&ctx.attr().endpoint_id)
-            .map_or("", |n| n.1.as_str());
-        Ok(out.set(name)?)
+            .map(|n| n.1)
+            .unwrap_or_default();
+        Ok(out.set(&name)?)
     }
     fn serial_number<P: TLVBuilderParent>(
         &self,
@@ -494,9 +506,10 @@ impl basic::ClusterHandler for Basic<'_> {
         out: Utf8StrBuilder<P>,
     ) -> Result<P, Error> {
         Ok(out.set(
-            self.serials
+            &self
+                .serials
                 .get(&ctx.attr().endpoint_id)
-                .map_or("", String::as_str),
+                .unwrap_or_default(),
         )?)
     }
     fn unique_id<P: TLVBuilderParent>(
@@ -506,7 +519,7 @@ impl basic::ClusterHandler for Basic<'_> {
     ) -> Result<P, Error> {
         let ep = ctx.attr().endpoint_id;
         if let Some(id) = self.unique_ids.get(&ep) {
-            return Ok(b.set(id)?);
+            return Ok(b.set(&id)?);
         }
         // Preserve endpoint 2's already commissioned identity. Limit the total to 32 bytes.
         let suffix = format!("-{ep:x}");
@@ -524,23 +537,35 @@ impl basic::ClusterHandler for Basic<'_> {
         // Samples restored from before this start are not radio latency.
         let started = Instant::now();
         let mut rx = self.input.clone();
+        let mut generation = self.generation.clone();
+        let readiness_paths = |kinds: &BTreeMap<u16, Kind>| {
+            kinds
+                .keys()
+                .flat_map(|&ep| {
+                    (4..=14)
+                        .chain([17])
+                        .map(move |attr| (ep, 0x90, attr))
+                        .chain([0, 1, 2, 3, 4, 7, 0x4000].map(move |attr| (ep, 0x300, attr)))
+                })
+                .collect::<Vec<_>>()
+        };
         let mut readiness =
-            crate::notifications::Readiness::new(self.kinds.keys().flat_map(|&ep| {
-                (4..=14)
-                    .chain([17])
-                    .map(move |attr| (ep, 0x90, attr))
-                    .chain([0, 1, 2, 3, 4, 7, 0x4000].map(move |attr| (ep, 0x300, attr)))
-            }));
+            crate::notifications::Readiness::new(readiness_paths(&self.kinds.snapshot()));
         loop {
             let now = Instant::now();
             let mut earliest: Option<Instant>;
+            // The served endpoints, as of this pass.
+            let kinds = &self.kinds.snapshot();
+            if generation.has_changed().unwrap_or(false) {
+                generation.mark_unchanged();
+                readiness.serve(readiness_paths(kinds));
+            }
             {
                 let input = rx.borrow_and_update();
                 let mut values = self.view.values.borrow_mut();
                 // Properties on a lamp or cover can arrive and expire independently.
                 let mut reachable = self.view.reachable.borrow_mut();
-                let current: std::collections::BTreeSet<_> = self
-                    .kinds
+                let current: std::collections::BTreeSet<_> = kinds
                     .keys()
                     .copied()
                     .filter(|ep| input.reachable(*ep, now, self.freshness))
@@ -550,13 +575,12 @@ impl basic::ClusterHandler for Basic<'_> {
                     values.keys().chain(input.keys()).copied().collect();
                 let mut completed = std::collections::BTreeSet::new();
                 let mut timer_reports = std::collections::BTreeSet::new();
-                for (&ep, kind) in self.kinds {
+                for (&ep, kind) in kinds {
                     if kind.color().is_none() {
                         continue;
                     }
                     let path = (ep, 0x300, 2);
-                    let value =
-                        crate::validity::value(path, &input, self.kinds, now, self.freshness);
+                    let value = crate::validity::value(path, &input, kinds, now, self.freshness);
                     let (report, finished) = readiness.color_timer(
                         ep,
                         value,
@@ -571,17 +595,9 @@ impl basic::ClusterHandler for Basic<'_> {
                     }
                 }
                 for path @ (ep, cluster, attr) in paths {
-                    let value =
-                        crate::validity::value(path, &input, self.kinds, now, self.freshness);
+                    let value = crate::validity::value(path, &input, kinds, now, self.freshness);
                     if let Some(expiry) = input.get(&path).and_then(|sample| {
-                        crate::validity::deadline(
-                            path,
-                            sample,
-                            &input,
-                            self.kinds,
-                            now,
-                            self.freshness,
-                        )
+                        crate::validity::deadline(path, sample, &input, kinds, now, self.freshness)
                     }) {
                         earliest = Some(earliest.map_or(expiry, |d| d.min(expiry)));
                     }
@@ -630,7 +646,7 @@ impl basic::ClusterHandler for Basic<'_> {
                             }
                         }
                         self.view.measurement_version.changed();
-                        if self.kinds.get(&ep) != Some(&Kind::Button)
+                        if kinds.get(&ep) != Some(&Kind::Button)
                             && if cluster == 0x300 && attr == 2 {
                                 timer_reports.remove(&ep)
                             } else {
@@ -679,24 +695,32 @@ impl basic::ClusterHandler for Basic<'_> {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {result=rx.changed()=>result.map_err(|_|ErrorCode::InvalidState)?,_=expiry=>()}
+            tokio::select! {
+                result = rx.changed() => result.map_err(|_| ErrorCode::InvalidState)?,
+                // A served endpoint was added, changed or retired.
+                _ = generation.changed() => (),
+                _ = expiry => (),
+            }
         }
     }
 }
 #[inline(never)]
 pub fn handlers<'a>(
     matter: &'a Matter<'a>,
-    mut rng: impl Rng + Copy,
-    endpoints: &'a [Endpoint<'a>],
-    kinds: &'a BTreeMap<u16, Kind>,
-    features: &'a crate::EndpointFeatures,
+    mut rng: impl Rng + Copy + 'a,
+    node: &'a crate::Node,
+    live: &'a crate::live::Composition,
     labels: crate::labels::Labels<'a>,
     input: watch::Receiver<Samples>,
     gestures: tokio::sync::mpsc::Receiver<(u16, Gesture)>,
     requests: tokio::sync::mpsc::Sender<crate::Request>,
     instance: &'a str,
     freshness: Duration,
+    applier: crate::changes::Applier<'a>,
 ) -> impl DataModel + 'a {
+    let kinds = &live.kinds;
+    let features = &live.features;
+    let labels = Rc::new(RefCell::new(labels));
     let identify_types = &features.identification;
     let names = &features.names;
     let meters = &features.meters;
@@ -712,20 +736,17 @@ pub fn handlers<'a>(
         projected: watch::channel(0).0,
         #[cfg(feature = "groups-scenes")]
         scenes: Rc::new(crate::scenes_core::ScenesState::for_endpoints(
-            endpoints
-                .iter()
-                .filter(|ep| ep.clusters.iter().any(|cluster| cluster.id == SCENES.id))
-                .map(|ep| ep.id),
+            crate::endpoints_with(node, SCENES.id),
         )),
         reachable: Default::default(),
         energy_seconds: Default::default(),
         values: Default::default(),
         basic_version: Dataver::new_rand(&mut rng),
         measurement_version: Dataver::new_rand(&mut rng),
-        false_when_unknown: features.false_when_unknown.clone(),
+        false_when_unknown: crate::live::Set::new(features.false_when_unknown.snapshot()),
     });
     let local_identify = LocalIdentify::new(
-        features.local_identify.iter().copied(),
+        features.local_identify.snapshot(),
         Dataver::new_rand(&mut rng),
         || Dataver::new_rand(&mut rng),
     );
@@ -760,7 +781,19 @@ pub fn handlers<'a>(
     );
     #[cfg(not(feature = "groups-scenes"))]
     let group_scenes = EmptyHandler;
-    let h = EmptyHandler;
+    // Matches no cluster: its `run` applies changes to the endpoints.
+    let h = EmptyHandler.chain(
+        |_, _| false,
+        applier.serve(
+            matter,
+            node,
+            live,
+            view.clone(),
+            labels.clone(),
+            local_identify.clone(),
+            rng,
+        ),
+    );
     #[cfg(feature = "configuration")]
     let h = h.chain(
         |e, c| e >= 2 && c == crate::configuration::CLUSTER_ID,
@@ -797,7 +830,7 @@ pub fn handlers<'a>(
         |ep, c| ep >= 2 && c == IDENTIFY.id,
         rs_matter::dm::ChainedHandler::new_with_matcher(
             move |ep: u16, _: u32| features.local_identify.contains(&ep),
-            Async(identify::HandlerAdaptor(local_identify)),
+            Async(identify::HandlerAdaptor(local_identify.clone())),
             identify::HandlerAsyncAdaptor(Identify {
                 methods: identify_types,
                 input: input.clone(),
@@ -810,13 +843,14 @@ pub fn handlers<'a>(
     let h = h.chain(
         |e, c| e >= 2 && c == Basic::CLUSTER.id,
         Async(basic::HandlerAdaptor(Basic {
-            labels: std::cell::RefCell::new(labels),
+            labels: labels.clone(),
             names,
             unique_ids: &features.unique_ids,
             serials: &features.serials,
             view: view.clone(),
             input: input.clone(),
             kinds,
+            generation: live.generation.subscribe(),
             instance,
             freshness,
         })),
@@ -1077,5 +1111,5 @@ pub fn handlers<'a>(
     );
     #[cfg(not(feature = "buttons"))]
     drop(gestures);
-    (Node::new(endpoints), h)
+    (node, h)
 }

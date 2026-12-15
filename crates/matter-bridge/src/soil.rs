@@ -12,10 +12,10 @@ use rs_matter::{
     tlv::{Nullable, TLVBuilderParent},
     with,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 pub(crate) struct Soil<'a> {
     pub view: Rc<View>,
-    pub kinds: &'a BTreeMap<u16, Kind>,
+    pub kinds: &'a crate::live::Table<Kind>,
 }
 impl soil::ClusterHandler for Soil<'_> {
     const CLUSTER: Cluster<'static> = soil::FULL_CLUSTER
