@@ -200,10 +200,13 @@ impl<R: Rng + Copy> Changer<'_, R> {
                     #[cfg(feature = "groups-scenes")]
                     {
                         let scenes = crate::model::SCENES.id;
+                        // A stored scene describes the old device: a new
+                        // device type starts without scenes.
+                        if served(ep, scenes) && matches!(step, Step::Reshape(_)) {
+                            self.view.scenes.retire(ctx.kv(), ep)?;
+                        }
                         if has(endpoint, scenes) {
                             self.view.scenes.configure(ctx.kv(), ep)?;
-                        } else if served(ep, scenes) {
-                            self.view.scenes.retire(ctx.kv(), ep)?;
                         }
                         if !has(endpoint, crate::model::GROUPS.id)
                             && served(ep, crate::model::GROUPS.id)
