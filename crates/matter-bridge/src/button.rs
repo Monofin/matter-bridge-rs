@@ -1,4 +1,9 @@
-//! A controller sees completed actions over the Matter event path. No gesture
+//! A controller sees completed actions over the Matter event path.
+//!
+//! The cluster serves MS|MSR|MSL|MSM (0x1e) and not ActionSwitch. Apple Home
+//! reads the FeatureMap when it creates the accessory and offers only a single
+//! press for 0x3a (MS|MSL|MSM|AS): MSM without MSR is not conformant before
+//! Matter 1.4. Each gesture is replayed as the full momentary sequence. No gesture
 //! is stored in the measurement snapshot or replayed on a new subscription.
 use rs_matter::{
     dm::{Cluster, Dataver, EVENT_DATA_TAG, HandlerContext, ReadContext, clusters::decl::switch},
@@ -23,14 +28,16 @@ impl switch::ClusterHandler for Switch {
     const CLUSTER: Cluster<'static> = switch::FULL_CLUSTER
         .with_features(
             (switch::Feature::MOMENTARY_SWITCH.bits()
+                | switch::Feature::MOMENTARY_SWITCH_RELEASE.bits()
                 | switch::Feature::MOMENTARY_SWITCH_MULTI_PRESS.bits()
-                | switch::Feature::ACTION_SWITCH.bits()
                 | switch::Feature::MOMENTARY_SWITCH_LONG_PRESS.bits()) as _,
         )
         .with_attrs(with!(required; switch::AttributeId::MultiPressMax))
         .with_cmds(with!())
         .with_events(with!(
             switch::EventId::InitialPress
+                | switch::EventId::ShortRelease
+                | switch::EventId::MultiPressOngoing
                 | switch::EventId::MultiPressComplete
                 | switch::EventId::LongPress
                 | switch::EventId::LongRelease
@@ -58,11 +65,33 @@ impl switch::ClusterHandler for Switch {
             ctx.emit_u32_event(ep, id, switch::EventId::InitialPress as _, priority, 1)?;
             match gesture {
                 Gesture::Single | Gesture::Double => {
-                    let count = if matches!(gesture, Gesture::Double) {
+                    let count: u8 = if matches!(gesture, Gesture::Double) {
                         2
                     } else {
                         1
                     };
+                    ctx.emit_u32_event(ep, id, switch::EventId::ShortRelease as _, priority, 1)?;
+                    for n in 2..=count {
+                        ctx.emit_event(
+                            ep,
+                            id,
+                            switch::EventId::MultiPressOngoing as _,
+                            priority,
+                            |mut event| {
+                                event.start_struct(&EVENT_DATA_TAG)?;
+                                event.u8(&TLVTag::Context(0), 1)?;
+                                event.u8(&TLVTag::Context(1), n)?;
+                                event.end_container()
+                            },
+                        )?;
+                        ctx.emit_u32_event(
+                            ep,
+                            id,
+                            switch::EventId::ShortRelease as _,
+                            priority,
+                            1,
+                        )?;
+                    }
                     ctx.emit_event(
                         ep,
                         id,
