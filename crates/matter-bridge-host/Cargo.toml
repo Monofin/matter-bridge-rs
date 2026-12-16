@@ -12,7 +12,7 @@ all-clusters = ["matter-bridge/all-clusters"]
 
 [dependencies]
 matter-bridge = { path = "../matter-bridge", default-features = false }
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461" }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c" }
 anyhow = "1"
 tokio = { version = "1", features = ["sync"] }
 libc = "0.2"
@@ -20,5 +20,5 @@ libc = "0.2"
 [dev-dependencies]
 rand = "0.10"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
-rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", default-features = false, features = ["strict-fabric-storage"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
+rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "13e08bb6b1592dee448bfbae8afc2b8f6e8bf86c", default-features = false, features = ["strict-fabric-storage"] }
