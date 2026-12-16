@@ -41,8 +41,8 @@ groups-scenes = [
 ]
 
 [dependencies]
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", default-features = false, features = ["std", "rustcrypto", "log"] }
-rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", default-features = false }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", default-features = false, features = ["std", "rustcrypto", "log"] }
+rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", default-features = false }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 rand = { version = "0.10", features = ["std", "std_rng", "sys_rng", "thread_rng"] }
@@ -52,14 +52,14 @@ embassy-futures = "0.1"
 log = "0.4"
 
 [target.'cfg(not(target_os = "espidf"))'.dependencies]
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", features = ["os"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", features = ["os"] }
 embassy-time = { version = "0.5", features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 # The zigbee-matter-rs production profile, so the crate's own tests run at bridge scale.
-rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
-rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", default-features = false, features = ["strict-fabric-storage"] }
+rs-matter = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", features = ["max-fabrics-5", "max-groups-per-fabric-32", "max-group-keys-per-fabric-5", "max-sessions-64", "max-exchanges-per-session-16", "stack-max-responders-16", "stack-max-subscriptions-64", "max-acls-per-fabric-8", "max-subjects-per-acl-16", "persistent-subscriptions"] }
+rs-matter-node-core = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", default-features = false, features = ["strict-fabric-storage"] }
 # Two IM buffers per responder (16) plus one per concurrent subscription
 # reporter (rs_matter_im::REPORTERS, 8): see the fork's FORK.md.
-rs-matter-stack = { git = "https://github.com/Monofin/rs-matter", rev = "e227f6083b31d024e0868479e19426d2d53112c1", default-features = false, features = ["max-im-buffers-64"] }
+rs-matter-stack = { git = "https://github.com/Monofin/rs-matter", rev = "3f927c1b112da96aa7e940f8f4212c727d18a461", default-features = false, features = ["max-im-buffers-64"] }
