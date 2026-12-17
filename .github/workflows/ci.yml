@@ -1,4 +1,3 @@
-# Move to .github/workflows/ci.yml: the automation token cannot push workflow files.
 name: CI
 on:
   push:
